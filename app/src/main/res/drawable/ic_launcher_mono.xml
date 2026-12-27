@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Material You monochrome Falcon geometric silhouette centered inside the 66dp safe zone -->
+    <!-- Body, head & upper swept wings -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M27.43,38.42 L31.09,45.14 L45.29,52.17 L54,64.34 L62.71,52.17 L76.91,45.14 L80.57,38.42 L60.53,48.46 L57.56,52.17 L56.28,48.9 L56.52,48.21 L57.91,47.72 L58.45,48.11 L58.5,47.17 L58.16,46.48 L57.07,46.13 L55.98,45.29 L51.23,45.29 L52.47,46.73 L50.44,52.17 L47.47,48.46 Z" />
+    <!-- Middle wing feathers -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M32.23,47.27 L35.65,52.22 L47.07,56.52 L44.55,52.96 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M75.77,47.27 L72.35,52.22 L60.93,56.52 L63.45,52.96 Z" />
+    <!-- Lower wing feathers -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M37.13,54.1 L40.4,57.91 L49.75,60.43 L47.87,57.76 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M70.87,54.1 L67.6,57.91 L58.25,60.43 L60.13,57.76 Z" />
+    <!-- Tail chevron -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M57.61,61.27 L54,66.17 L50.39,61.27 L48.61,64.44 L54,71.56 L59.39,64.44 Z" />
+</vector>
