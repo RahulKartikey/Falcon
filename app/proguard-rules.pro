@@ -2,6 +2,7 @@
 -keep class dev.falcon.app.FalconApp { *; }
 -keep class dev.falcon.app.MainActivity { *; }
 -keep class dev.falcon.app.ShareActivity { *; }
+-keep class dev.falcon.app.CookieLoginActivity { *; }
 -keep class dev.falcon.app.DownloadService { *; }
 -keep class dev.falcon.app.FalconTileService { *; }
 -keep class dev.falcon.app.ApkFileProvider { *; }

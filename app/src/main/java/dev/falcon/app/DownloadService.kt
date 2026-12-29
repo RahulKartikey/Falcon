@@ -25,6 +25,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -58,6 +59,7 @@ class DownloadService : Service() {
         val downloadPlaylist: Boolean,
         val preThumbPath: String?,
         val infoJsonPath: String? = null,
+        val batchId: String = "",
         val batchIndex: Int = 0,
         val batchTotal: Int = 0,
         val directSlides: List<DirectSlideItem> = emptyList(),
@@ -81,7 +83,16 @@ class DownloadService : Service() {
         val title: String
     )
 
+    private data class BatchStats(
+        val total: Int,
+        var succeeded: Int = 0,
+        var failed: Int = 0,
+        var lastRecent: RecentDownload? = null,
+        val kind: MediaKind = MediaKind.VIDEO
+    )
+
     private val queue = ConcurrentLinkedQueue<MediaJob>()
+    private val batchStatsMap = ConcurrentHashMap<String, BatchStats>()
     private val worker = Executors.newSingleThreadExecutor { r ->
         Thread(r, "fl-download-worker").apply { isDaemon = true }
     }
@@ -116,8 +127,30 @@ class DownloadService : Service() {
 
             ACTION_CLEAR_QUEUE -> {
                 queue.clear()
+                val paused = Prefs(this).loadPausedJob()
+                if (paused != null && (paused.pendingBatchJson.isNotBlank() || paused.batchTotal > 1)) {
+                    Prefs(this).savePausedJob(
+                        paused.copy(
+                            batchId = "",
+                            batchIndex = 0,
+                            batchTotal = 0,
+                            batchSucceeded = 0,
+                            batchFailed = 0,
+                            pendingBatchJson = ""
+                        )
+                    )
+                }
+                if (paused?.batchId?.isNotBlank() == true) {
+                    batchStatsMap.remove(paused.batchId)
+                }
                 DownloadRepository.activeDownload?.let { cur ->
-                    DownloadRepository.updateActive(cur.copy(queuedTitles = emptyList()))
+                    DownloadRepository.updateActive(
+                        cur.copy(
+                            queuedTitles = emptyList(),
+                            batchIndex = if (cur.phase == DownloadPhase.PAUSED) 0 else cur.batchIndex,
+                            batchTotal = if (cur.phase == DownloadPhase.PAUSED) 0 else cur.batchTotal
+                        )
+                    )
                 }
                 return START_NOT_STICKY
             }
@@ -129,6 +162,14 @@ class DownloadService : Service() {
                     return START_NOT_STICKY
                 }
                 Prefs(this).savePausedJob(null)
+                if (paused.batchTotal > 1 && paused.batchId.isNotBlank()) {
+                    batchStatsMap[paused.batchId] = BatchStats(
+                        total = paused.batchTotal,
+                        succeeded = paused.batchSucceeded,
+                        failed = paused.batchFailed,
+                        kind = paused.kind
+                    )
+                }
                 val job = MediaJob(
                     id = paused.jobId.ifBlank { UUID.randomUUID().toString() },
                     partialKey = paused.partialKey.ifBlank { makePartialKey(paused.url, paused.formatLabel) },
@@ -145,6 +186,9 @@ class DownloadService : Service() {
                     downloadPlaylist = paused.downloadPlaylist,
                     preThumbPath = paused.thumbnailPath,
                     infoJsonPath = paused.infoJsonPath,
+                    batchId = paused.batchId,
+                    batchIndex = paused.batchIndex,
+                    batchTotal = paused.batchTotal,
                     directVideoUrl = paused.directVideoUrl,
                     directAudioUrl = paused.directAudioUrl,
                     directVideoMime = paused.directVideoMime,
@@ -154,10 +198,12 @@ class DownloadService : Service() {
                     directAudioBytes = paused.directAudioBytes,
                     uploader = paused.uploader
                 )
-                // Re-insert resumed job at the front while preserving any queued batch items!
+                val restoredBatch = parsePendingBatchJobs(paused)
+                // Re-insert resumed job + its remaining batch items at the front while preserving any newly queued items!
                 val remaining = ArrayList<MediaJob>()
                 while (true) remaining.add(queue.poll() ?: break)
                 queue.offer(job)
+                restoredBatch.forEach { queue.offer(it) }
                 remaining.forEach { queue.offer(it) }
                 activateQueue(job, initialProgress = paused.progress)
             }
@@ -168,13 +214,14 @@ class DownloadService : Service() {
                     enterForegroundMinimalAndStop()
                     return START_NOT_STICKY
                 }
-                cleanupAbandonedPausedFiles()
                 val kind = MediaKind.fromId(intent.getIntExtra(EXTRA_KIND, MediaKind.VIDEO.id))
                 val formatLabel = intent.getStringExtra(EXTRA_FORMAT_LABEL).orEmpty()
                     .ifBlank { if (kind == MediaKind.AUDIO) "Audio" else "Video" }
+                val partialKey = makePartialKey(url, formatLabel)
+                cleanupPausedFilesIfSameKey(setOf(partialKey))
                 val job = MediaJob(
                     id = UUID.randomUUID().toString(),
-                    partialKey = makePartialKey(url, formatLabel),
+                    partialKey = partialKey,
                     url = url,
                     titleHint = intent.getStringExtra(EXTRA_TITLE).orEmpty()
                         .ifBlank { UrlExtractor.hostLabel(url) },
@@ -208,15 +255,20 @@ class DownloadService : Service() {
                     enterForegroundMinimalAndStop()
                     return START_NOT_STICKY
                 }
-                cleanupAbandonedPausedFiles()
                 val kind = MediaKind.fromId(intent.getIntExtra(EXTRA_KIND, MediaKind.VIDEO.id))
                 val sortSpec = intent.getStringExtra(EXTRA_SORT_SPEC).orEmpty()
                 val audioFormat = intent.getStringExtra(EXTRA_AUDIO_FORMAT).orEmpty()
                 val formatLabel = intent.getStringExtra(EXTRA_FORMAT_LABEL).orEmpty()
                     .ifBlank { if (kind == MediaKind.AUDIO) "Audio" else "Video" }
+                val batchKeys = entries.mapTo(HashSet()) { makePartialKey(it.url, formatLabel) }
+                cleanupPausedFilesIfSameKey(batchKeys)
                 val total = entries.size
-                entries.forEachIndexed { idx, entry ->
-                    val job = MediaJob(
+                val batchId = UUID.randomUUID().toString()
+                if (total > 1) {
+                    batchStatsMap[batchId] = BatchStats(total = total, kind = kind)
+                }
+                val batchJobs = entries.mapIndexed { idx, entry ->
+                    MediaJob(
                         id = UUID.randomUUID().toString(),
                         partialKey = makePartialKey(entry.url, formatLabel),
                         url = entry.url,
@@ -232,11 +284,12 @@ class DownloadService : Service() {
                         downloadPlaylist = false,
                         preThumbPath = null,
                         infoJsonPath = null,
-                        batchIndex = idx + 1,
-                        batchTotal = total
+                        batchId = if (total > 1) batchId else "",
+                        batchIndex = if (total > 1) idx + 1 else 0,
+                        batchTotal = if (total > 1) total else 0
                     )
-                    enqueueJob(job)
                 }
+                enqueueBatchJobs(batchJobs)
             }
 
             ACTION_ENQUEUE_SLIDES -> {
@@ -246,7 +299,6 @@ class DownloadService : Service() {
                     enterForegroundMinimalAndStop()
                     return START_NOT_STICKY
                 }
-                cleanupAbandonedPausedFiles()
                 val sourceUrl = intent.getStringExtra(EXTRA_URL).orEmpty()
                 val title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "Photo" }
                 val label = if (slides.size == 1) {
@@ -254,9 +306,11 @@ class DownloadService : Service() {
                 } else {
                     "${slides.size} items"
                 }
+                val partialKey = makePartialKey(sourceUrl, label)
+                cleanupPausedFilesIfSameKey(setOf(partialKey))
                 val job = MediaJob(
                     id = UUID.randomUUID().toString(),
-                    partialKey = makePartialKey(sourceUrl, label),
+                    partialKey = partialKey,
                     url = sourceUrl,
                     titleHint = title,
                     kind = if (slides.all { !it.isVideo }) MediaKind.PHOTO else MediaKind.VIDEO,
@@ -279,9 +333,22 @@ class DownloadService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun cleanupAbandonedPausedFiles() {
+    private fun cleanupPausedFilesIfSameKey(partialKeys: Set<String>) {
         val oldPaused = Prefs(this).loadPausedJob() ?: return
+        if (oldPaused.partialKey.isBlank() || oldPaused.partialKey !in partialKeys) return
+        clearPausedRecordAndFiles(oldPaused)
+    }
+
+    private fun cleanupAllPausedFiles() {
+        val oldPaused = Prefs(this).loadPausedJob() ?: return
+        clearPausedRecordAndFiles(oldPaused)
+    }
+
+    private fun clearPausedRecordAndFiles(oldPaused: PausedDownloadRecord) {
         Prefs(this).savePausedJob(null)
+        if (oldPaused.batchId.isNotBlank()) {
+            batchStatsMap.remove(oldPaused.batchId)
+        }
         if (oldPaused.partialKey.isNotBlank()) {
             try {
                 File(filesDir, "partial/${oldPaused.partialKey}").deleteRecursively()
@@ -290,9 +357,39 @@ class DownloadService : Service() {
         }
     }
 
+    private fun clearPausedRecordIfMatches(job: MediaJob) {
+        val saved = Prefs(this).loadPausedJob() ?: return
+        if (saved.partialKey == job.partialKey || saved.jobId == job.id) {
+            Prefs(this).savePausedJob(null)
+        }
+    }
+
+    private fun toPausedActiveDownload(paused: PausedDownloadRecord): ActiveDownload =
+        ActiveDownload(
+            jobId = paused.jobId,
+            partialKey = paused.partialKey,
+            url = paused.url,
+            title = paused.title,
+            kind = paused.kind,
+            formatLabel = paused.formatLabel,
+            phase = DownloadPhase.PAUSED,
+            progress = paused.progress,
+            statusNote = paused.reason,
+            thumbnailPath = paused.thumbnailPath,
+            queuedTitles = Prefs.parsePendingBatchTitles(paused.pendingBatchJson),
+            batchIndex = paused.batchIndex,
+            batchTotal = paused.batchTotal
+        )
+
     private fun enqueueJob(job: MediaJob) {
         queue.offer(job)
         activateQueue(job, initialProgress = -1f)
+    }
+
+    private fun enqueueBatchJobs(jobs: List<MediaJob>) {
+        if (jobs.isEmpty()) return
+        jobs.forEach { queue.offer(it) }
+        activateQueue(jobs.first(), initialProgress = -1f)
     }
 
     private fun activateQueue(leadJob: MediaJob, initialProgress: Float) {
@@ -323,8 +420,38 @@ class DownloadService : Service() {
         drainQueue()
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "FGS dataSync timeout reached (startId=$startId, fgsType=$fgsType)")
+        val job = activeJobRef.get()
+        if (job != null) {
+            if (job.directSlides.isEmpty()) {
+                stopSignal.compareAndSet(null, "PAUSE")
+                val cur = DownloadRepository.activeDownload
+                if (cur != null && cur.jobId == job.id) {
+                    val pctLabel = if (cur.progress > 0f) {
+                        "Paused at ${String.format("%.1f%%", cur.progress)}"
+                    } else {
+                        "Paused (time limit)"
+                    }
+                    persistPausedState(job, cur, cur.progress.coerceAtLeast(0f), pctLabel)
+                }
+            } else {
+                stopSignal.compareAndSet(null, "CANCEL")
+            }
+            DirectMediaEngine.abortActiveConnections()
+            activeProcessId.get()?.let { pid ->
+                try {
+                    YoutubeDL.getInstance().destroyProcessById(pid)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        stopForegroundCleanly()
+        stopSelf()
+    }
+
     override fun onDestroy() {
-        stopSignal.set("CANCEL")
+        stopSignal.compareAndSet(null, "CANCEL")
         DirectMediaEngine.abortActiveConnections()
         activeProcessId.get()?.let { pid ->
             try {
@@ -359,11 +486,17 @@ class DownloadService : Service() {
                 isProcessing.set(false)
                 val cur = DownloadRepository.activeDownload
                 if (cur?.phase == DownloadPhase.PAUSED) {
-                    // Keep service alive cleanly only if queue has waiting items; drop foreground bar
+                    // Pending batch entries are already persisted in Prefs; drop foreground and stop cleanly
+                    queue.clear()
                     stopForegroundCleanly()
-                    if (queue.isEmpty()) stopSelf()
+                    stopSelf()
                 } else if (queue.isEmpty()) {
-                    DownloadRepository.updateActive(null)
+                    val savedPaused = Prefs(this).loadPausedJob()
+                    if (savedPaused != null) {
+                        DownloadRepository.updateActive(toPausedActiveDownload(savedPaused))
+                    } else {
+                        DownloadRepository.updateActive(null)
+                    }
                     stopForegroundCleanly()
                     stopSelf()
                 } else {
@@ -410,7 +543,16 @@ class DownloadService : Service() {
                 val safeBase = sanitizeFileName(job.titleHint).take(64).trimEnd('.', ' ').ifBlank { "Falcon" }
                 val tempFile = File(stagingDir, "$safeBase$suffix.$ext")
                 tempFile.parentFile?.mkdirs()
-                downloadDirectFile(slide.downloadUrl, tempFile) { filePct, speedText ->
+                val isIgSlide = isInstagramSlideUrl(slide.downloadUrl, job.url)
+                val slideUa = if (isIgSlide) CookieStore.WEBVIEW_UA else null
+                val slideCookies = if (isIgSlide) loadInstagramCookieHeader() else null
+                val downloadedFile = downloadDirectFile(
+                    urlStr = slide.downloadUrl,
+                    dest = tempFile,
+                    userAgent = slideUa,
+                    cookieHeader = slideCookies,
+                    detectImageExt = !slide.isVideo
+                ) { filePct, speedText ->
                     val overallPct = ((idx.toFloat() + filePct / 100f) / total.toFloat()) * 100f
                     val live = state.copy(
                         progress = overallPct.coerceIn(0f, 100f),
@@ -421,10 +563,15 @@ class DownloadService : Service() {
                     updateForegroundNotification(live, force = false)
                 }
 
+                if (stopSignal.get() == "CANCEL") {
+                    DownloadRepository.emitMessage("Download cancelled")
+                    return
+                }
+
                 val itemKind = if (slide.isVideo) MediaKind.VIDEO else MediaKind.PHOTO
                 val saved = MediaStoreSaver.saveToGallery(
                     context = this,
-                    sourceFile = tempFile,
+                    sourceFile = downloadedFile,
                     kind = itemKind,
                     jobId = "${job.id}_$idx",
                     preFetchedThumb = null
@@ -454,8 +601,12 @@ class DownloadService : Service() {
                 lastRecent?.let { postCompletionNotification(it) }
             }
         } catch (t: Throwable) {
-            Log.e(TAG, "Direct slide download failed: ${t.message}")
-            DownloadRepository.emitMessage("Failed to save photo — check connection")
+            if (stopSignal.get() == "CANCEL" || t is InterruptedException || t is DirectMediaEngine.StoppedException) {
+                DownloadRepository.emitMessage("Download cancelled")
+            } else {
+                Log.e(TAG, "Direct slide download failed: ${t.message}")
+                DownloadRepository.emitMessage("Failed to save photo — check connection")
+            }
         } finally {
             activeJobRef.set(null)
             stagingDir.deleteRecursively()
@@ -525,37 +676,15 @@ class DownloadService : Service() {
         updateForegroundNotification(current, force = true)
 
         var lastProgressPct = 0f
+        var didInitialResolve = false
+        var refreshedOnce = false
         val tStart = SystemClock.elapsedRealtime()
 
         try {
             // Resolve direct URLs on-the-fly for Quick / Share / Playlist Batch jobs (YouTube, Instagram Reels, X/Twitter)
             if (job.directVideoUrl.isNullOrBlank() && job.directAudioUrl.isNullOrBlank()) {
-                val maxH = parseMaxHeightFromSortSpec(job.sortSpec)
-                val resolved = when {
-                    UrlExtractor.isYouTubeUrl(job.url) -> MediaInspector.resolveYouTubeDirectQuick(
-                        ctx = this,
-                        url = job.url,
-                        kind = job.kind,
-                        maxHeight = maxH,
-                        audioFormat = job.audioFormat
-                    )
-                    UrlExtractor.isInstagramUrl(job.url) &&
-                        !UrlExtractor.isInstagramStoryUrl(job.url) &&
-                        !UrlExtractor.isInstagramPostPath(job.url) -> MediaInspector.resolveInstagramDirectQuick(
-                        ctx = this,
-                        url = job.url,
-                        kind = job.kind,
-                        audioFormat = job.audioFormat
-                    )
-                    UrlExtractor.isXUrl(job.url) -> MediaInspector.resolveXDirectQuick(
-                        ctx = this,
-                        url = job.url,
-                        kind = job.kind,
-                        maxHeight = maxH,
-                        audioFormat = job.audioFormat
-                    )
-                    else -> null
-                }
+                didInitialResolve = true
+                val resolved = resolveDirectQuickForJob(job)
                 if (stopSignal.get() != null) {
                     handleStopSignal(job, current, lastProgressPct, partialDir)
                     return
@@ -588,8 +717,8 @@ class DownloadService : Service() {
                 updateForegroundNotification(current, force = true)
             }
 
-            val videoUrl = job.directVideoUrl?.takeIf { it.startsWith("http") }
-            val audioUrl = job.directAudioUrl?.takeIf { it.startsWith("http") }
+            var videoUrl = job.directVideoUrl?.takeIf { it.startsWith("http") }
+            var audioUrl = job.directAudioUrl?.takeIf { it.startsWith("http") }
             if (job.kind == MediaKind.AUDIO && audioUrl == null) {
                 runYtDlpJob(job)
                 return
@@ -601,11 +730,11 @@ class DownloadService : Service() {
 
             val videoPart = File(partialDir, "video.part")
             val audioPart = File(partialDir, "audio.part")
-            val needVideo = job.kind != MediaKind.AUDIO && videoUrl != null
-            val needAudio = (job.kind == MediaKind.AUDIO || audioUrl != null) && audioUrl != null
+            var needVideo = job.kind != MediaKind.AUDIO && videoUrl != null
+            var needAudio = (job.kind == MediaKind.AUDIO || audioUrl != null) && audioUrl != null
 
-            val vEst = if (needVideo) job.directVideoBytes.coerceAtLeast(0L) else 0L
-            val aEst = if (needAudio) job.directAudioBytes.coerceAtLeast(0L) else 0L
+            var vEst = if (needVideo) job.directVideoBytes.coerceAtLeast(0L) else 0L
+            var aEst = if (needAudio) job.directAudioBytes.coerceAtLeast(0L) else 0L
 
             val vDone = java.util.concurrent.atomic.AtomicLong(0L)
             val vTotal = java.util.concurrent.atomic.AtomicLong(vEst)
@@ -635,9 +764,16 @@ class DownloadService : Service() {
                     if (!force && now - lastEmitMs < 180L) return
                     lastEmitMs = now
 
-                    val pct = if (totalAll > 0L) {
-                        ((totalDone.toDouble() / totalAll.toDouble()) * 100.0).toFloat().coerceIn(0f, 99.9f)
+                    // Keep combined progress strictly monotonic (scale Step 1 to 0..90% when audio size is not yet known)
+                    val scaledRawPct = if (totalAll > 0L) {
+                        val base = ((totalDone.toDouble() / totalAll.toDouble()) * 100.0).toFloat()
+                        if (needAudio && aTotal.get() == 0L) {
+                            (base * 0.90f).coerceIn(0f, 90f)
+                        } else {
+                            base.coerceIn(0f, 99.9f)
+                        }
                     } else -1f
+                    val pct = if (scaledRawPct >= 0f) maxOf(lastProgressPct, scaledRawPct) else -1f
                     if (pct >= 0f) lastProgressPct = pct
 
                     // Responsive 1.5s rolling EMA speed calculation (reacts immediately to full Wi-Fi speed!)
@@ -675,33 +811,119 @@ class DownloadService : Service() {
                 }
             }
 
-            // Step 1: Download video stream (if video mode)
-            if (needVideo) {
-                DirectMediaEngine.downloadChunked(
-                    urlStr = videoUrl!!,
-                    destFile = videoPart,
-                    userAgent = job.directUserAgent,
-                    expectedBytes = vEst,
-                    stopCheck = { stopSignal.get() }
-                ) { done, tot ->
-                    vDone.set(done)
-                    if (tot > 0L) vTotal.set(tot)
-                    emitCombinedProgress(false)
-                }
-            }
+            // Steps 1 & 2: Download streams; on 403/410 expired signed URL, re-resolve ONCE while preserving matching partial chunks!
+            while (true) {
+                try {
+                    if (needVideo) {
+                        DirectMediaEngine.downloadChunked(
+                            urlStr = videoUrl!!,
+                            destFile = videoPart,
+                            userAgent = job.directUserAgent,
+                            expectedBytes = vEst,
+                            stopCheck = { stopSignal.get() }
+                        ) { done, tot ->
+                            vDone.set(done)
+                            if (tot > 0L) vTotal.set(tot)
+                            emitCombinedProgress(false)
+                        }
+                    }
 
-            // Step 2: Download audio stream (if separate adaptive audio OR audio-only mode)
-            if (needAudio) {
-                DirectMediaEngine.downloadChunked(
-                    urlStr = audioUrl!!,
-                    destFile = audioPart,
-                    userAgent = job.directUserAgent,
-                    expectedBytes = aEst,
-                    stopCheck = { stopSignal.get() }
-                ) { done, tot ->
-                    aDone.set(done)
-                    if (tot > 0L) aTotal.set(tot)
-                    emitCombinedProgress(false)
+                    if (needAudio) {
+                        DirectMediaEngine.downloadChunked(
+                            urlStr = audioUrl!!,
+                            destFile = audioPart,
+                            userAgent = job.directUserAgent,
+                            expectedBytes = aEst,
+                            stopCheck = { stopSignal.get() }
+                        ) { done, tot ->
+                            aDone.set(done)
+                            if (tot > 0L) aTotal.set(tot)
+                            emitCombinedProgress(false)
+                        }
+                    }
+                    break
+                } catch (he: DirectMediaEngine.HttpStatusException) {
+                    val canRefresh = (he.code == 403 || he.code == 410) &&
+                        !refreshedOnce &&
+                        (!didInitialResolve || SystemClock.elapsedRealtime() - tStart > 15_000L)
+                    if (!canRefresh) throw he
+
+                    refreshedOnce = true
+                    stopSignal.get()?.let {
+                        handleStopSignal(job, current, lastProgressPct, partialDir)
+                        return
+                    }
+                    current = current.copy(
+                        statusNote = "Refreshing link…",
+                        speedText = "",
+                        etaText = ""
+                    )
+                    DownloadRepository.updateActive(current)
+                    updateForegroundNotification(current, force = true)
+
+                    val refreshed = try {
+                        resolveDirectQuickForJob(job)
+                    } catch (t: Throwable) {
+                        if (stopSignal.get() != null) {
+                            handleStopSignal(job, current, lastProgressPct, partialDir)
+                            return
+                        }
+                        Log.w(TAG, "Direct URL refresh failed (${t.message})")
+                        null
+                    }
+                    stopSignal.get()?.let {
+                        handleStopSignal(job, current, lastProgressPct, partialDir)
+                        return
+                    }
+                    val nextVideoUrl = refreshed?.videoUrl?.takeIf { it.startsWith("http") }
+                    val nextAudioUrl = refreshed?.audioUrl?.takeIf { it.startsWith("http") }
+                    val usable = refreshed != null && (
+                        (job.kind == MediaKind.AUDIO && nextAudioUrl != null) ||
+                            (job.kind != MediaKind.AUDIO && nextVideoUrl != null)
+                        )
+                    if (!usable) throw he
+
+                    // Keep existing `.chunks` / `.part` intact whenever expected byte lengths still match!
+                    if (refreshed!!.videoBytes > 0L && job.directVideoBytes > 0L && refreshed.videoBytes != job.directVideoBytes) {
+                        deletePartSidecars(videoPart)
+                        vDone.set(0L)
+                    }
+                    if (refreshed.audioBytes > 0L && job.directAudioBytes > 0L && refreshed.audioBytes != job.directAudioBytes) {
+                        deletePartSidecars(audioPart)
+                        aDone.set(0L)
+                    }
+
+                    job = job.copy(
+                        titleHint = refreshed.title.ifBlank { job.titleHint },
+                        uploader = refreshed.uploader.ifBlank { job.uploader },
+                        preThumbPath = job.preThumbPath ?: refreshed.localThumbPath,
+                        directVideoUrl = refreshed.videoUrl,
+                        directAudioUrl = refreshed.audioUrl,
+                        directVideoMime = refreshed.videoMime,
+                        directAudioMime = refreshed.audioMime,
+                        directUserAgent = refreshed.userAgent,
+                        directVideoBytes = refreshed.videoBytes,
+                        directAudioBytes = refreshed.audioBytes,
+                        formatLabel = refreshed.formatLabel.ifBlank { job.formatLabel }
+                    )
+                    activeJobRef.set(job)
+                    videoUrl = nextVideoUrl
+                    audioUrl = nextAudioUrl
+                    needVideo = job.kind != MediaKind.AUDIO && videoUrl != null
+                    needAudio = (job.kind == MediaKind.AUDIO || audioUrl != null) && audioUrl != null
+                    vEst = if (needVideo) job.directVideoBytes.coerceAtLeast(0L) else 0L
+                    aEst = if (needAudio) job.directAudioBytes.coerceAtLeast(0L) else 0L
+                    if (vEst > 0L) vTotal.set(vEst)
+                    if (aEst > 0L) aTotal.set(aEst)
+                    current = current.copy(
+                        title = job.titleHint,
+                        formatLabel = formatBadgeForJob(job),
+                        thumbnailPath = job.preThumbPath,
+                        statusNote = ""
+                    )
+                    DownloadRepository.updateActive(current)
+                    updateForegroundNotification(current, force = true)
+                    Log.i(TAG, "Re-resolved expired direct URL (HTTP ${he.code}) for ${job.url}, resuming partial files")
                 }
             }
 
@@ -800,22 +1022,19 @@ class DownloadService : Service() {
             )
             DownloadRepository.addRecent(this, recent)
 
-            Prefs(this).savePausedJob(null)
+            clearPausedRecordIfMatches(job)
             partialDir.deleteRecursively()
             Log.i(TAG, "Direct native download COMPLETE in ${SystemClock.elapsedRealtime() - tStart}ms (${saved.sizeBytes} bytes)")
 
-            val folderLabel = when (job.kind) {
-                MediaKind.AUDIO -> "Music/Falcon"
-                MediaKind.PHOTO -> "Pictures/Falcon"
-                MediaKind.VIDEO -> "Movies/Falcon"
-            }
-            if (job.batchTotal <= 1 || job.batchIndex == job.batchTotal) {
-                val msg = if (job.batchTotal > 1) {
-                    "Batch complete (${job.batchTotal} items) → $folderLabel"
-                } else {
-                    "Saved to $folderLabel"
+            if (job.batchTotal > 1 && job.batchId.isNotBlank()) {
+                recordBatchItemResult(job, succeeded = true, recent = recent)
+            } else {
+                val folderLabel = when (job.kind) {
+                    MediaKind.AUDIO -> "Music/Falcon"
+                    MediaKind.PHOTO -> "Pictures/Falcon"
+                    MediaKind.VIDEO -> "Movies/Falcon"
                 }
-                DownloadRepository.emitMessage(msg)
+                DownloadRepository.emitMessage("Saved to $folderLabel")
                 postCompletionNotification(recent)
             }
         } catch (_: DirectMediaEngine.StoppedException) {
@@ -874,7 +1093,11 @@ class DownloadService : Service() {
 
         try {
             if (!FalconApp.awaitEngineReady(this)) {
-                DownloadRepository.emitMessage("Download engine failed to initialize")
+                if (job.batchTotal > 1 && job.batchId.isNotBlank()) {
+                    recordBatchItemResult(job, succeeded = false, failureDetail = "Download engine failed to initialize")
+                } else {
+                    DownloadRepository.emitMessage("Download engine failed to initialize")
+                }
                 return
             }
             if (stopSignal.get() != null) {
@@ -1018,7 +1241,7 @@ class DownloadService : Service() {
                 return
             }
 
-            val outputFiles = findOutputFiles(partialDir)
+            val outputFiles = findOutputFiles(partialDir, job.kind)
             if (outputFiles.isEmpty()) {
                 throw IllegalStateException("No output media file produced")
             }
@@ -1068,20 +1291,22 @@ class DownloadService : Service() {
                 lastRecent = recent
             }
 
-            Prefs(this).savePausedJob(null)
+            clearPausedRecordIfMatches(job)
             partialDir.deleteRecursively()
             Log.i(TAG, "Saved job ${job.id}: ${outputFiles.size} file(s)")
 
-            val folderLabel = when (job.kind) {
-                MediaKind.AUDIO -> "Music/Falcon"
-                MediaKind.PHOTO -> "Pictures/Falcon"
-                MediaKind.VIDEO -> "Movies/Falcon"
-            }
-            if (job.batchTotal <= 1 || job.batchIndex == job.batchTotal) {
-                val msg = when {
-                    job.batchTotal > 1 -> "Batch complete (${job.batchTotal} items) → $folderLabel"
-                    outputFiles.size == 1 -> "Saved to $folderLabel"
-                    else -> "Saved ${outputFiles.size} files to $folderLabel"
+            if (job.batchTotal > 1 && job.batchId.isNotBlank()) {
+                recordBatchItemResult(job, succeeded = true, recent = lastRecent)
+            } else {
+                val folderLabel = when (job.kind) {
+                    MediaKind.AUDIO -> "Music/Falcon"
+                    MediaKind.PHOTO -> "Pictures/Falcon"
+                    MediaKind.VIDEO -> "Movies/Falcon"
+                }
+                val msg = if (outputFiles.size == 1) {
+                    "Saved to $folderLabel"
+                } else {
+                    "Saved ${outputFiles.size} files to $folderLabel"
                 }
                 DownloadRepository.emitMessage(msg)
                 lastRecent?.let { postCompletionNotification(it) }
@@ -1098,10 +1323,13 @@ class DownloadService : Service() {
             } else {
                 Log.e(TAG, "Download failed for ${job.url}: ${t.message}")
                 partialDir.deleteRecursively()
-                if (job.batchTotal > 1) {
-                    DownloadRepository.emitMessage("Skipped ${job.batchIndex}/${job.batchTotal}: ${friendlyError(t.message)}")
+                val err = friendlyError(t.message)
+                if (job.batchTotal > 1 && job.batchId.isNotBlank()) {
+                    recordBatchItemResult(job, succeeded = false, failureDetail = err)
+                } else if (job.batchTotal > 1) {
+                    DownloadRepository.emitMessage("Skipped ${job.batchIndex}/${job.batchTotal}: $err")
                 } else {
-                    DownloadRepository.emitMessage(friendlyError(t.message))
+                    DownloadRepository.emitMessage(err)
                 }
             }
         } finally {
@@ -1123,10 +1351,161 @@ class DownloadService : Service() {
                 DownloadRepository.emitMessage("Download paused")
             }
             else -> {
-                Prefs(this).savePausedJob(null)
+                clearPausedRecordIfMatches(job)
+                if (job.batchId.isNotBlank()) batchStatsMap.remove(job.batchId)
                 partialDir.deleteRecursively()
                 DownloadRepository.emitMessage("Download cancelled")
             }
+        }
+    }
+
+    private fun resolveDirectQuickForJob(job: MediaJob): ResolvedDirectMedia? {
+        val maxH = parseMaxHeightFromSortSpec(job.sortSpec)
+        return when {
+            UrlExtractor.isYouTubeUrl(job.url) -> MediaInspector.resolveYouTubeDirectQuick(
+                ctx = this,
+                url = job.url,
+                kind = job.kind,
+                maxHeight = maxH,
+                audioFormat = job.audioFormat
+            )
+            UrlExtractor.isInstagramUrl(job.url) &&
+                !UrlExtractor.isInstagramStoryUrl(job.url) &&
+                !UrlExtractor.isInstagramPostPath(job.url) -> MediaInspector.resolveInstagramDirectQuick(
+                ctx = this,
+                url = job.url,
+                kind = job.kind,
+                audioFormat = job.audioFormat
+            )
+            UrlExtractor.isXUrl(job.url) -> MediaInspector.resolveXDirectQuick(
+                ctx = this,
+                url = job.url,
+                kind = job.kind,
+                maxHeight = maxH,
+                audioFormat = job.audioFormat
+            )
+            else -> null
+        }
+    }
+
+    private fun deletePartSidecars(partFile: File) {
+        try { partFile.delete() } catch (_: Throwable) {}
+        try { File(partFile.parentFile, "${partFile.name}.chunks").delete() } catch (_: Throwable) {}
+        try { File(partFile.parentFile, "${partFile.name}.done").delete() } catch (_: Throwable) {}
+    }
+
+    private fun recordBatchItemResult(
+        job: MediaJob,
+        succeeded: Boolean,
+        recent: RecentDownload? = null,
+        failureDetail: String? = null
+    ) {
+        val stats = batchStatsMap[job.batchId] ?: return
+        var doneSummary: Triple<String, String, RecentDownload?>? = null
+        synchronized(stats) {
+            if (succeeded) {
+                stats.succeeded++
+                if (recent != null) stats.lastRecent = recent
+            } else {
+                stats.failed++
+            }
+            val finished = (stats.succeeded + stats.failed >= stats.total) ||
+                queue.none { it.batchId == job.batchId }
+            if (finished) {
+                batchStatsMap.remove(job.batchId)
+                val folderLabel = when (stats.kind) {
+                    MediaKind.AUDIO -> "Music/Falcon"
+                    MediaKind.PHOTO -> "Pictures/Falcon"
+                    MediaKind.VIDEO -> "Movies/Falcon"
+                }
+                val summary = when {
+                    stats.failed == 0 -> "Batch complete (${stats.succeeded} saved) → $folderLabel"
+                    stats.succeeded == 0 -> "Batch failed (${stats.failed} failed)"
+                    else -> "Batch complete (${stats.succeeded} saved, ${stats.failed} failed) → $folderLabel"
+                }
+                val title = if (stats.failed > 0) "Batch finished" else "Batch complete"
+                doneSummary = Triple(title, summary, stats.lastRecent)
+            }
+        }
+        val finalSummary = doneSummary
+        if (finalSummary != null) {
+            val (title, msg, lastSaved) = finalSummary
+            DownloadRepository.emitMessage(msg)
+            lastSaved?.let {
+                postCompletionNotification(
+                    item = it,
+                    titleOverride = title,
+                    contentTextOverride = msg
+                )
+            }
+        } else if (!succeeded && !failureDetail.isNullOrBlank()) {
+            DownloadRepository.emitMessage("Skipped ${job.batchIndex}/${job.batchTotal}: $failureDetail")
+        }
+    }
+
+    private fun serializePendingBatchJson(remaining: List<MediaJob>): String {
+        if (remaining.isEmpty()) return ""
+        val arr = JSONArray()
+        remaining.forEach { m ->
+            arr.put(JSONObject().apply {
+                put("u", m.url)
+                put("t", m.titleHint)
+                put("k", m.kind.id)
+                put("s", m.sortSpec)
+                put("a", m.audioFormat)
+                put("l", m.formatLabel)
+                put("fs", m.formatSelector)
+                put("ts", m.trimStart)
+                put("te", m.trimEnd)
+                put("sub", m.includeSubtitles)
+                put("pl", m.downloadPlaylist)
+                put("bid", m.batchId)
+                put("bi", m.batchIndex)
+                put("bt", m.batchTotal)
+                if (!m.preThumbPath.isNullOrBlank()) put("tp", m.preThumbPath)
+                if (!m.infoJsonPath.isNullOrBlank()) put("ij", m.infoJsonPath)
+            })
+        }
+        return arr.toString()
+    }
+
+    private fun parsePendingBatchJobs(paused: PausedDownloadRecord): List<MediaJob> {
+        val raw = paused.pendingBatchJson
+        if (raw.isBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val list = ArrayList<MediaJob>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val u = o.optString("u")
+                if (!u.startsWith("http")) continue
+                val label = o.optString("l", "").ifBlank { paused.formatLabel }
+                list.add(
+                    MediaJob(
+                        id = UUID.randomUUID().toString(),
+                        partialKey = makePartialKey(u, label),
+                        url = u,
+                        titleHint = o.optString("t", "").ifBlank { UrlExtractor.hostLabel(u) },
+                        kind = MediaKind.fromId(o.optInt("k", paused.kind.id)),
+                        formatSelector = o.optString("fs", ""),
+                        sortSpec = o.optString("s", paused.sortSpec),
+                        audioFormat = o.optString("a", paused.audioFormat),
+                        formatLabel = label,
+                        trimStart = o.optString("ts", ""),
+                        trimEnd = o.optString("te", ""),
+                        includeSubtitles = o.optBoolean("sub", false),
+                        downloadPlaylist = o.optBoolean("pl", false),
+                        preThumbPath = o.optString("tp", "").takeIf { it.isNotBlank() },
+                        infoJsonPath = o.optString("ij", "").takeIf { it.isNotBlank() },
+                        batchId = o.optString("bid", paused.batchId),
+                        batchIndex = o.optInt("bi", 0),
+                        batchTotal = o.optInt("bt", paused.batchTotal)
+                    )
+                )
+            }
+            list
+        } catch (_: Throwable) {
+            emptyList()
         }
     }
 
@@ -1136,6 +1515,9 @@ class DownloadService : Service() {
         pct: Float,
         reason: String
     ) {
+        val pendingJobs = queue.toList()
+        val pendingJson = serializePendingBatchJson(pendingJobs)
+        val stats = if (job.batchId.isNotBlank()) batchStatsMap[job.batchId] else null
         val rec = PausedDownloadRecord(
             jobId = job.id,
             partialKey = job.partialKey,
@@ -1161,7 +1543,13 @@ class DownloadService : Service() {
             directUserAgent = job.directUserAgent,
             directVideoBytes = job.directVideoBytes,
             directAudioBytes = job.directAudioBytes,
-            uploader = job.uploader
+            uploader = job.uploader,
+            batchId = job.batchId,
+            batchIndex = job.batchIndex,
+            batchTotal = job.batchTotal,
+            batchSucceeded = stats?.succeeded ?: 0,
+            batchFailed = stats?.failed ?: 0,
+            pendingBatchJson = pendingJson
         )
         Prefs(this).savePausedJob(rec)
         DownloadRepository.updateActive(
@@ -1171,7 +1559,7 @@ class DownloadService : Service() {
                 speedText = "",
                 etaText = "",
                 statusNote = reason,
-                queuedTitles = queue.map { it.titleHint }
+                queuedTitles = pendingJobs.map { it.titleHint }
             )
         )
     }
@@ -1304,17 +1692,22 @@ class DownloadService : Service() {
             } catch (_: Throwable) {
             }
         } else if (activeJobRef.get() == null) {
-            cleanupAbandonedPausedFiles()
+            cleanupAllPausedFiles()
             queue.clear()
+            batchStatsMap.clear()
             DownloadRepository.updateActive(null)
             DownloadRepository.emitMessage("Download cancelled")
             stopIfIdle()
         }
     }
 
-    private fun findOutputFiles(dir: File): List<File> {
+    private fun findOutputFiles(dir: File, kind: MediaKind): List<File> {
         val files = dir.listFiles() ?: return emptyList()
-        val ignoredExt = setOf("part", "ytdl", "tmp", "jpg", "jpeg", "png", "webp", "json", "vtt", "srt", "ass")
+        val ignoredExt = if (kind == MediaKind.PHOTO) {
+            setOf("part", "ytdl", "tmp", "json", "vtt", "srt", "ass")
+        } else {
+            setOf("part", "ytdl", "tmp", "jpg", "jpeg", "png", "webp", "gif", "json", "vtt", "srt", "ass")
+        }
         return files
             .filter { f ->
                 f.isFile &&
@@ -1341,30 +1734,102 @@ class DownloadService : Service() {
             "connection aborted" in l
     }
 
+    private fun isInstagramSlideUrl(slideUrl: String, sourceUrl: String): Boolean {
+        val host = try {
+            Uri.parse(slideUrl).host.orEmpty().lowercase()
+        } catch (_: Throwable) {
+            ""
+        }
+        if (host == "instagram.com" || host.endsWith(".instagram.com") ||
+            host == "instagr.am" || host.endsWith(".cdninstagram.com") ||
+            host == "cdninstagram.com" || host.endsWith(".fbcdn.net") || host == "fbcdn.net"
+        ) {
+            return true
+        }
+        return UrlExtractor.isInstagramUrl(sourceUrl)
+    }
+
+    private fun loadInstagramCookieHeader(): String? {
+        val file = CookieStore.cookieFileIfPresent(this, CookieStore.Site.INSTAGRAM) ?: return null
+        return try {
+            val map = LinkedHashMap<String, String>()
+            file.readLines().forEach { line ->
+                if (line.isBlank() || line.startsWith("#")) return@forEach
+                val parts = line.split('\t')
+                if (parts.size >= 7) {
+                    val name = parts[5].trim()
+                    val value = parts[6].trim()
+                    if (name.isNotEmpty() && value.isNotEmpty()) map[name] = value
+                }
+            }
+            if (map.isEmpty()) null else map.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun detectImageExtension(contentType: String?, urlStr: String, fallbackExt: String): String {
+        val ct = contentType.orEmpty().substringBefore(';').trim().lowercase()
+        when (ct) {
+            "image/png" -> return "png"
+            "image/webp" -> return "webp"
+            "image/gif" -> return "gif"
+            "image/jpeg", "image/jpg" -> return "jpg"
+        }
+        val path = try {
+            Uri.parse(urlStr).path.orEmpty()
+        } catch (_: Throwable) {
+            urlStr.substringBefore('?').substringBefore('#')
+        }
+        val urlExt = path.substringAfterLast('.', "").lowercase()
+        return when (urlExt) {
+            "png", "webp", "gif", "jpg" -> urlExt
+            "jpeg" -> "jpg"
+            else -> fallbackExt.ifBlank { "jpg" }
+        }
+    }
+
     private fun downloadDirectFile(
         urlStr: String,
         dest: File,
+        userAgent: String? = null,
+        cookieHeader: String? = null,
+        detectImageExt: Boolean = false,
         onProgress: ((Float, String) -> Unit)? = null
-    ) {
+    ): File {
+        val ua = userAgent?.takeIf { it.isNotBlank() }
+            ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             connectTimeout = 10_000
             readTimeout = 20_000
             instanceFollowRedirects = true
-            setRequestProperty(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            )
+            setRequestProperty("User-Agent", ua)
+            if (!cookieHeader.isNullOrBlank()) {
+                setRequestProperty("Cookie", cookieHeader)
+            }
         }
+        DirectMediaEngine.trackConnection(conn)
         try {
+            if (stopSignal.get() == "CANCEL") throw InterruptedException("Cancelled")
             if (conn.responseCode !in 200..299) {
                 throw IllegalStateException("HTTP ${conn.responseCode}")
+            }
+            val actualDest = if (detectImageExt) {
+                val detectedExt = detectImageExtension(conn.contentType, urlStr, dest.extension.lowercase())
+                if (detectedExt != dest.extension.lowercase()) {
+                    File(dest.parentFile, "${dest.nameWithoutExtension}.$detectedExt")
+                } else {
+                    dest
+                }
+            } else {
+                dest
             }
             val totalLen = conn.contentLengthLong
             var downloaded = 0L
             val startNs = SystemClock.elapsedRealtime()
             var lastEmitMs = 0L
             conn.inputStream.use { input ->
-                FileOutputStream(dest).use { out ->
+                FileOutputStream(actualDest).use { out ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
                         if (stopSignal.get() == "CANCEL") throw InterruptedException("Cancelled")
@@ -1391,7 +1856,10 @@ class DownloadService : Service() {
                     out.flush()
                 }
             }
+            if (stopSignal.get() == "CANCEL") throw InterruptedException("Cancelled")
+            return actualDest
         } finally {
+            DirectMediaEngine.untrackConnection(conn)
             conn.disconnect()
         }
     }
@@ -1527,7 +1995,11 @@ class DownloadService : Service() {
         return builder.build()
     }
 
-    private fun postCompletionNotification(item: RecentDownload) {
+    private fun postCompletionNotification(
+        item: RecentDownload,
+        titleOverride: String? = null,
+        contentTextOverride: String? = null
+    ) {
         if (!canPostNotifications()) return
         try {
             val viewIntent = Intent(Intent.ACTION_VIEW).apply {
@@ -1547,8 +2019,8 @@ class DownloadService : Service() {
             }
             val notif = Notification.Builder(this, CHANNEL_COMPLETE)
                 .setSmallIcon(R.drawable.ic_qs_falcon)
-                .setContentTitle(item.title)
-                .setContentText("Saved to $folder")
+                .setContentTitle(titleOverride ?: item.title)
+                .setContentText(contentTextOverride ?: "Saved to $folder")
                 .setAutoCancel(true)
                 .setContentIntent(pi)
                 .build()

@@ -2,7 +2,6 @@ package dev.falcon.app
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -25,8 +24,10 @@ import android.text.method.DigitsKeyListener
 import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
 import android.util.TypedValue
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
@@ -155,11 +156,21 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
     private var lastActiveThumbPath: String? = null
 
     // Recent Downloads Card
+    private lateinit var recentHeaderTitle: TextView
     private lateinit var recentCountBadge: TextView
+    private lateinit var recentSelectBtn: TextView
+    private lateinit var recentSelectAllBtn: TextView
+    private lateinit var recentDoneBtn: TextView
+    private lateinit var recentSelectionBar: LinearLayout
+    private lateinit var recentBulkShareBtn: LinearLayout
+    private lateinit var recentBulkLinksBtn: LinearLayout
+    private lateinit var recentBulkDeleteBtn: LinearLayout
     private lateinit var recentFilterBar: LinearLayout
     private lateinit var recentEmptyText: TextView
     private lateinit var recentListContainer: LinearLayout
     private var activeFilter = RecentFilter.ALL
+    private var recentSelectionMode = false
+    private val selectedRecentIds = LinkedHashSet<String>()
     private val filterUpdaters = mutableListOf<() -> Unit>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -242,6 +253,10 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
     override fun onBackPressed() {
         if (::drawerHost.isInitialized && drawerHost.isDrawerOpen()) {
             drawerHost.close()
+            return
+        }
+        if (recentSelectionMode) {
+            exitRecentSelectionMode()
             return
         }
         if (currentInspected != null) {
@@ -1276,14 +1291,8 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
             setOnClickListener {
                 val titles = DownloadRepository.activeDownload?.queuedTitles.orEmpty()
                 if (titles.isEmpty()) return@setOnClickListener
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("Queued (${titles.size})")
-                    .setItems(titles.toTypedArray(), null)
-                    .setNegativeButton("Close", null)
-                    .setPositiveButton("Clear Queue") { _, _ ->
-                        DownloadService.clearQueue(this@MainActivity)
-                    }
-                    .show()
+                Haptics.perform(this@MainActivity, Haptics.Kind.TICK)
+                showQueueSheet(titles)
             }
         }
         badgeRow.addView(activeBadgeText)
@@ -1373,25 +1382,83 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
             }
         }
 
+        val neutralRipple = if (palette.isDark) Color.argb(26, 255, 255, 255) else Color.argb(18, 12, 24, 41)
+        val dangerRipple = if (palette.isDark) Color.argb(38, 251, 113, 133) else Color.argb(26, 225, 29, 72)
+
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2f), 0, dp(2f), dp(6f))
+            setPadding(dp(2f), 0, dp(2f), dp(7f))
         }
-        headerRow.addView(TextView(this).apply {
+        recentHeaderTitle = TextView(this).apply {
             text = "Recent"
             setTextColor(palette.textSecondary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
+        }
         recentCountBadge = TextView(this).apply {
             setTextColor(palette.textSecondary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.4f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             fontFeatureSettings = "tnum"
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(8f)
+                marginEnd = dp(6f)
+            }
         }
+        recentSelectBtn = TextView(this).apply {
+            text = "Select"
+            setTextColor(palette.accent)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            background = UiKit.makeRippleRoundedBg(this@MainActivity, palette.accentSoft, neutralRipple, 999f)
+            setPadding(dp(11f), dp(4.5f), dp(11f), dp(4.5f))
+            visibility = View.GONE
+            UiKit.attachPressScale(this, 0.94f)
+            setOnClickListener {
+                Haptics.perform(this@MainActivity, Haptics.Kind.TICK)
+                enterRecentSelectionMode()
+            }
+        }
+        recentSelectAllBtn = TextView(this).apply {
+            text = "Select all"
+            setTextColor(palette.textPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.4f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            background = UiKit.makeRippleRoundedBg(this@MainActivity, palette.segmentBg, neutralRipple, 999f)
+            setPadding(dp(10f), dp(4.5f), dp(10f), dp(4.5f))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(6f) }
+            UiKit.attachPressScale(this, 0.94f)
+            setOnClickListener {
+                Haptics.perform(this@MainActivity, Haptics.Kind.TICK)
+                toggleSelectAllFilteredRecents()
+            }
+        }
+        recentDoneBtn = TextView(this).apply {
+            text = "Done"
+            setTextColor(palette.accent)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            background = UiKit.makeRippleRoundedBg(this@MainActivity, palette.accentSoft, neutralRipple, 999f)
+            setPadding(dp(11f), dp(4.5f), dp(11f), dp(4.5f))
+            visibility = View.GONE
+            UiKit.attachPressScale(this, 0.94f)
+            setOnClickListener {
+                Haptics.perform(this@MainActivity, Haptics.Kind.TICK)
+                exitRecentSelectionMode()
+            }
+        }
+        headerRow.addView(recentHeaderTitle)
         headerRow.addView(recentCountBadge)
+        headerRow.addView(recentSelectBtn)
+        headerRow.addView(recentSelectAllBtn)
+        headerRow.addView(recentDoneBtn)
         card.addView(headerRow)
 
         recentFilterBar = UiKit.makeSegmentedControl(
@@ -1407,9 +1474,60 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
             registry = filterUpdaters
         ).apply {
             visibility = View.GONE
-            (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(6f)
+            (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(7f)
         }
         card.addView(recentFilterBar)
+
+        // Compact multi-select action bar (always immediately accessible above the list)
+        recentSelectionBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(8f)
+            }
+        }
+        recentBulkShareBtn = makeBulkActionPill(
+            iconRes = R.drawable.ic_share,
+            label = "Share",
+            fillColor = palette.segmentBg,
+            contentColor = palette.textPrimary,
+            rippleColor = neutralRipple
+        ) {
+            Haptics.perform(this, Haptics.Kind.CLICK)
+            shareSelectedRecents()
+        }
+        recentBulkLinksBtn = makeBulkActionPill(
+            iconRes = R.drawable.ic_link,
+            label = "Links",
+            fillColor = palette.segmentBg,
+            contentColor = palette.textPrimary,
+            rippleColor = neutralRipple
+        ) {
+            Haptics.perform(this, Haptics.Kind.TICK)
+            copySelectedLinks()
+        }
+        recentBulkDeleteBtn = makeBulkActionPill(
+            iconRes = R.drawable.ic_delete,
+            label = "Delete",
+            fillColor = palette.dangerSoft,
+            contentColor = palette.danger,
+            rippleColor = dangerRipple
+        ) {
+            Haptics.perform(this, Haptics.Kind.CLICK)
+            confirmDeleteSelectedRecents()
+        }
+        recentSelectionBar.addView(recentBulkShareBtn, LinearLayout.LayoutParams(0, dp(37f), 1f).apply {
+            marginEnd = dp(7f)
+        })
+        recentSelectionBar.addView(recentBulkLinksBtn, LinearLayout.LayoutParams(0, dp(37f), 1f).apply {
+            marginEnd = dp(7f)
+        })
+        recentSelectionBar.addView(recentBulkDeleteBtn, LinearLayout.LayoutParams(0, dp(37f), 1f))
+        card.addView(recentSelectionBar)
 
         recentEmptyText = TextView(this).apply {
             text = "Paste or share any link — videos, playlists, audio, and photos save directly to Gallery."
@@ -1424,6 +1542,37 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
         }
         card.addView(recentListContainer)
         return card
+    }
+
+    private fun makeBulkActionPill(
+        iconRes: Int,
+        label: String,
+        fillColor: Int,
+        contentColor: Int,
+        rippleColor: Int,
+        onClick: () -> Unit
+    ): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            background = UiKit.makeRippleRoundedBg(this@MainActivity, fillColor, rippleColor, 11f)
+            UiKit.attachPressScale(this, 0.95f)
+            setOnClickListener { onClick() }
+            addView(ImageView(context).apply {
+                setImageResource(iconRes)
+                setColorFilter(contentColor)
+                layoutParams = LinearLayout.LayoutParams(dp(15f), dp(15f)).apply { marginEnd = dp(6f) }
+            })
+            addView(TextView(context).apply {
+                text = label
+                setTextColor(contentColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.3f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                maxLines = 1
+            })
+        }
     }
 
     // --- Dynamic Fetch, Batch & Quick Download ---
@@ -1465,7 +1614,9 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
             UrlExtractor.isInstagramStoryUrl(u) ||
             UrlExtractor.isInstagramShareUrl(u) ||
             UrlExtractor.isPurePlaylistUrl(u) ||
-            UrlExtractor.isPinterestUrl(u)
+            UrlExtractor.isPinterestUrl(u) ||
+            UrlExtractor.isRedditUrl(u) ||
+            UrlExtractor.isFacebookShareUrl(u)
         ) {
             startFetchForUrl(u)
             return
@@ -2014,9 +2165,8 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
     }
 
     /**
-     * True edge-to-edge full-screen swipeable photo lightbox!
-     * Swipe left/right smoothly between all slides with VelocityTracker flick physics,
-     * live slide counter (1 / 3), dot indicators, selection toggle, and 1-tap Save.
+     * True edge-to-edge full-screen swipeable photo lightbox with smooth pinch-to-zoom,
+     * double-tap zoom, bounded panning, and flick paging between slides.
      */
     private fun showFullScreenGallery(
         slides: List<CarouselSlide>,
@@ -2054,6 +2204,13 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
             )
         }
 
+        // Fixed gesture stage so coordinate deltas never oscillate while imgView transforms
+        val touchStage = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
         val imgView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             layoutParams = FrameLayout.LayoutParams(
@@ -2061,7 +2218,62 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
-        root.addView(imgView)
+        touchStage.addView(imgView)
+        root.addView(touchStage)
+
+        var zoomScale = 1f
+        var panX = 0f
+        var panY = 0f
+
+        fun clampPan(tx: Float, ty: Float, scale: Float): Pair<Float, Float> {
+            val cw = touchStage.width.toFloat()
+            val ch = touchStage.height.toFloat()
+            if (cw <= 0f || ch <= 0f || scale <= 1.01f) return 0f to 0f
+            val d = imgView.drawable
+            val iw = (d?.intrinsicWidth ?: 0).toFloat()
+            val ih = (d?.intrinsicHeight ?: 0).toFloat()
+            val drawnW: Float
+            val drawnH: Float
+            if (iw > 0f && ih > 0f) {
+                val baseFit = minOf(cw / iw, ch / ih)
+                drawnW = iw * baseFit * scale
+                drawnH = ih * baseFit * scale
+            } else {
+                drawnW = cw * scale
+                drawnH = ch * scale
+            }
+            val maxTx = ((drawnW - cw) * 0.5f).coerceAtLeast(0f)
+            val maxTy = ((drawnH - ch) * 0.5f).coerceAtLeast(0f)
+            return tx.coerceIn(-maxTx, maxTx) to ty.coerceIn(-maxTy, maxTy)
+        }
+
+        fun applyTransform(animate: Boolean = false) {
+            val clamped = clampPan(panX, panY, zoomScale)
+            panX = clamped.first
+            panY = clamped.second
+            imgView.animate().cancel()
+            if (animate) {
+                imgView.animate()
+                    .scaleX(zoomScale)
+                    .scaleY(zoomScale)
+                    .translationX(panX)
+                    .translationY(panY)
+                    .setDuration(190L)
+                    .start()
+            } else {
+                imgView.scaleX = zoomScale
+                imgView.scaleY = zoomScale
+                imgView.translationX = panX
+                imgView.translationY = panY
+            }
+        }
+
+        fun resetZoom(animate: Boolean = false) {
+            zoomScale = 1f
+            panX = 0f
+            panY = 0f
+            applyTransform(animate)
+        }
 
         val loadingWrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2203,14 +2415,14 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
                     dotsRow.addView(dot)
                 }
             }
-            imgView.animate().cancel()
+            resetZoom(animate = false)
             val previewPath = s.localPreviewPath
             if (previewPath.isNullOrBlank()) {
-                ThumbLoader.load(null, imgView)
+                ThumbLoader.load(null, imgView, maxDimPx = 1600)
                 loadingWrap.visibility = View.VISIBLE
             } else {
                 loadingWrap.visibility = View.GONE
-                ThumbLoader.load(previewPath, imgView) { loaded ->
+                ThumbLoader.load(previewPath, imgView, maxDimPx = 1600) { loaded ->
                     if (slides[curIdx].index == s.index) {
                         loadingWrap.visibility = if (loaded) View.GONE else View.VISIBLE
                     }
@@ -2258,29 +2470,136 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
         val flingMin = dpF(320f)
         var downX = 0f
         var downY = 0f
+        var lastPanX = 0f
+        var lastPanY = 0f
         var swiping = false
+        var multiTouchUsed = false
         var vt: VelocityTracker? = null
 
-        imgView.setOnTouchListener { _, ev ->
+        val scaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                    multiTouchUsed = true
+                    swiping = false
+                    return true
+                }
+
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val prevScale = zoomScale
+                    val nextScale = (zoomScale * detector.scaleFactor).coerceIn(1f, 3.5f)
+                    val ratio = if (prevScale > 0f) nextScale / prevScale else 1f
+                    val focusX = detector.focusX - touchStage.width * 0.5f
+                    val focusY = detector.focusY - touchStage.height * 0.5f
+                    zoomScale = nextScale
+                    panX = (panX - focusX) * ratio + focusX
+                    panY = (panY - focusY) * ratio + focusY
+                    applyTransform(animate = false)
+                    return true
+                }
+
+                override fun onScaleEnd(detector: ScaleGestureDetector) {
+                    if (zoomScale < 1.05f) {
+                        resetZoom(animate = true)
+                    } else {
+                        applyTransform(animate = true)
+                    }
+                }
+            }
+        )
+
+        val gestureDetector = GestureDetector(
+            this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    if (zoomScale > 1.05f) {
+                        resetZoom(animate = true)
+                    } else {
+                        val targetScale = 2.25f
+                        val focusX = e.x - touchStage.width * 0.5f
+                        val focusY = e.y - touchStage.height * 0.5f
+                        zoomScale = targetScale
+                        panX = -focusX * (targetScale - 1f)
+                        panY = -focusY * (targetScale - 1f)
+                        applyTransform(animate = true)
+                    }
+                    return true
+                }
+
+                override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                    if (slides.size == 1 && zoomScale <= 1.05f) {
+                        dialog.dismiss()
+                        return true
+                    }
+                    return false
+                }
+            }
+        )
+
+        touchStage.setOnTouchListener { _, ev ->
+            val wasScaling = scaleDetector.isInProgress
+            scaleDetector.onTouchEvent(ev)
+            val isScalingNow = scaleDetector.isInProgress
+            gestureDetector.onTouchEvent(ev)
+
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     vt?.recycle()
                     vt = VelocityTracker.obtain().also { it.addMovement(ev) }
                     downX = ev.x
                     downY = ev.y
+                    lastPanX = ev.x
+                    lastPanY = ev.y
                     swiping = false
+                    multiTouchUsed = false
+                    true
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    multiTouchUsed = true
+                    swiping = false
+                    if (zoomScale > 1.05f) {
+                        panX = imgView.translationX
+                        panY = imgView.translationY
+                    } else {
+                        imgView.animate().translationX(0f).setDuration(100L).start()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    // Re-anchor drag to remaining finger to avoid jump on finger lift
+                    val upIdx = ev.actionIndex
+                    val remainIdx = if (upIdx == 0) 1 else 0
+                    if (remainIdx < ev.pointerCount) {
+                        lastPanX = ev.getX(remainIdx)
+                        lastPanY = ev.getY(remainIdx)
+                    }
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    vt?.addMovement(ev)
-                    val dx = ev.x - downX
-                    val dy = ev.y - downY
-                    if (!swiping && abs(dx) > slop && abs(dx) > abs(dy) * 1.15f) {
-                        swiping = true
+                    if (isScalingNow || wasScaling || ev.pointerCount > 1) {
+                        lastPanX = ev.x
+                        lastPanY = ev.y
+                        return@setOnTouchListener true
                     }
-                    if (swiping) {
-                        val atEdge = (dx > 0f && curIdx == 0) || (dx < 0f && curIdx == slides.lastIndex)
-                        imgView.translationX = if (atEdge) dx * 0.28f else dx
+                    if (zoomScale > 1.05f) {
+                        val dx = ev.x - lastPanX
+                        val dy = ev.y - lastPanY
+                        lastPanX = ev.x
+                        lastPanY = ev.y
+                        panX += dx
+                        panY += dy
+                        applyTransform(animate = false)
+                    } else if (!multiTouchUsed) {
+                        vt?.addMovement(ev)
+                        val dx = ev.x - downX
+                        val dy = ev.y - downY
+                        if (!swiping && abs(dx) > slop && abs(dx) > abs(dy) * 1.15f) {
+                            swiping = true
+                        }
+                        if (swiping) {
+                            val atEdge = (dx > 0f && curIdx == 0) || (dx < 0f && curIdx == slides.lastIndex)
+                            imgView.translationX = if (atEdge) dx * 0.28f else dx
+                        }
                     }
                     true
                 }
@@ -2292,8 +2611,8 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
                     } ?: 0f
                     vt?.recycle()
                     vt = null
-                    val threshold = (root.width * 0.22f).coerceAtLeast(dpF(64f))
-                    if (swiping && slides.size > 1) {
+                    if (swiping && !multiTouchUsed && zoomScale <= 1.05f && slides.size > 1) {
+                        val threshold = (root.width * 0.22f).coerceAtLeast(dpF(64f))
                         when {
                             (dx < -threshold || vx < -flingMin) && curIdx < slides.lastIndex -> {
                                 curIdx++
@@ -2309,10 +2628,11 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
                                 imgView.animate().translationX(0f).setDuration(160L).start()
                             }
                         }
-                    } else if (!swiping && abs(dx) < slop && abs(ev.y - downY) < slop) {
-                        if (slides.size == 1) dialog.dismiss()
+                    } else if (zoomScale <= 1.05f && imgView.translationX != 0f) {
+                        imgView.animate().translationX(0f).setDuration(160L).start()
                     }
                     swiping = false
+                    multiTouchUsed = false
                     true
                 }
                 else -> false
@@ -2344,7 +2664,7 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
                     match.localPreviewPath = readyPath
                     if (dialog.isShowing && slides[curIdx].index == readyIdx) {
                         loadingWrap.visibility = View.GONE
-                        ThumbLoader.load(readyPath, imgView) { loaded ->
+                        ThumbLoader.load(readyPath, imgView, maxDimPx = 1600) { loaded ->
                             if (slides[curIdx].index == readyIdx) {
                                 loadingWrap.visibility = if (loaded) View.GONE else View.VISIBLE
                             }
@@ -2387,7 +2707,7 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
             else -> {
                 AppUpdater.checkNow(this, manual = true)
                 if (engState.status != EngineStatus.UPDATING && engState.status != EngineStatus.INITIALIZING) {
-                    FalconApp.updateYtDlpAsync(this, silent = true)
+                    FalconApp.checkUpdatesOnForeground(this, force = true)
                 }
             }
         }
@@ -2565,33 +2885,113 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
     }
 
     override fun onRecentsChanged(items: List<RecentDownload>) {
+        val validIds = items.mapTo(HashSet()) { it.id }
+        selectedRecentIds.retainAll(validIds)
+        if (recentSelectionMode && items.isEmpty()) {
+            recentSelectionMode = false
+        }
         recentFilterBar.visibility = if (items.size >= 5) View.VISIBLE else View.GONE
         if (items.size < 5) activeFilter = RecentFilter.ALL
         filterUpdaters.forEach { it() }
         renderFilteredRecents(items)
     }
 
-    private fun renderFilteredRecents(allItems: List<RecentDownload>) {
-        val filtered = when (activeFilter) {
+    private fun getFilteredRecents(allItems: List<RecentDownload>): List<RecentDownload> {
+        return when (activeFilter) {
             RecentFilter.ALL -> allItems
             RecentFilter.VIDEO -> allItems.filter { it.kind == MediaKind.VIDEO }
             RecentFilter.AUDIO -> allItems.filter { it.kind == MediaKind.AUDIO }
             RecentFilter.PHOTO -> allItems.filter { it.kind == MediaKind.PHOTO }
         }
+    }
+
+    private fun enterRecentSelectionMode(initialSelectedId: String? = null) {
+        recentSelectionMode = true
+        if (initialSelectedId != null) {
+            selectedRecentIds.add(initialSelectedId)
+        }
+        renderFilteredRecents(DownloadRepository.recentDownloads)
+    }
+
+    private fun exitRecentSelectionMode() {
+        recentSelectionMode = false
+        selectedRecentIds.clear()
+        renderFilteredRecents(DownloadRepository.recentDownloads)
+    }
+
+    private fun toggleSelectAllFilteredRecents() {
+        val filtered = getFilteredRecents(DownloadRepository.recentDownloads)
+        if (filtered.isEmpty()) return
+        val allSelected = filtered.all { it.id in selectedRecentIds }
+        if (allSelected) {
+            filtered.forEach { selectedRecentIds.remove(it.id) }
+        } else {
+            filtered.forEach { selectedRecentIds.add(it.id) }
+        }
+        renderFilteredRecents(DownloadRepository.recentDownloads)
+    }
+
+    private fun renderFilteredRecents(allItems: List<RecentDownload>) {
+        val validIds = allItems.mapTo(HashSet()) { it.id }
+        selectedRecentIds.retainAll(validIds)
+        if (recentSelectionMode && allItems.isEmpty()) {
+            recentSelectionMode = false
+        }
+
+        val filtered = getFilteredRecents(allItems)
         recentListContainer.removeAllViews()
+
         if (allItems.isEmpty()) {
             recentEmptyText.visibility = View.VISIBLE
+            recentHeaderTitle.text = "Recent"
+            recentHeaderTitle.setTextColor(palette.textSecondary)
             recentCountBadge.text = ""
+            recentSelectBtn.visibility = View.GONE
+            recentSelectAllBtn.visibility = View.GONE
+            recentDoneBtn.visibility = View.GONE
+            recentSelectionBar.visibility = View.GONE
             return
         }
         recentEmptyText.visibility = View.GONE
-        val totalBytes = allItems.sumOf { it.fileSizeBytes }
-        val totalSize = UiKit.formatFileSize(totalBytes)
-        recentCountBadge.text = if (totalSize.isNotEmpty()) "${filtered.size} · $totalSize" else "${filtered.size}"
+
+        if (recentSelectionMode) {
+            val selectedItems = allItems.filter { it.id in selectedRecentIds }
+            val selSize = UiKit.formatFileSize(selectedItems.sumOf { it.fileSizeBytes })
+            recentHeaderTitle.text = "${selectedItems.size} selected"
+            recentHeaderTitle.setTextColor(palette.textPrimary)
+            recentCountBadge.text = if (selSize.isNotEmpty()) selSize else ""
+            recentSelectBtn.visibility = View.GONE
+            recentSelectAllBtn.visibility = if (filtered.isNotEmpty()) View.VISIBLE else View.GONE
+            val allFilteredSelected = filtered.isNotEmpty() && filtered.all { it.id in selectedRecentIds }
+            recentSelectAllBtn.text = if (allFilteredSelected) "Deselect all" else "Select all"
+            recentDoneBtn.visibility = View.VISIBLE
+            recentSelectionBar.visibility = View.VISIBLE
+
+            val hasSelection = selectedItems.isNotEmpty()
+            val hasLinks = selectedItems.any { it.sourceUrl.isNotBlank() }
+            recentBulkShareBtn.alpha = if (hasSelection) 1f else 0.42f
+            recentBulkShareBtn.isEnabled = hasSelection
+            recentBulkLinksBtn.alpha = if (hasLinks) 1f else 0.42f
+            recentBulkLinksBtn.isEnabled = hasLinks
+            recentBulkDeleteBtn.alpha = if (hasSelection) 1f else 0.42f
+            recentBulkDeleteBtn.isEnabled = hasSelection
+        } else {
+            recentHeaderTitle.text = "Recent"
+            recentHeaderTitle.setTextColor(palette.textSecondary)
+            val totalBytes = allItems.sumOf { it.fileSizeBytes }
+            val totalSize = UiKit.formatFileSize(totalBytes)
+            recentCountBadge.text = if (totalSize.isNotEmpty()) "${filtered.size} · $totalSize" else "${filtered.size}"
+            recentSelectBtn.visibility = if (allItems.size >= 2) View.VISIBLE else View.GONE
+            recentSelectAllBtn.visibility = View.GONE
+            recentDoneBtn.visibility = View.GONE
+            recentSelectionBar.visibility = View.GONE
+        }
 
         filtered.forEachIndexed { idx, item ->
-            if (idx > 0) recentListContainer.addView(UiKit.makeDivider(this, palette))
-            recentListContainer.addView(buildRecentRow(item))
+            if (!recentSelectionMode && idx > 0) {
+                recentListContainer.addView(UiKit.makeDivider(this, palette))
+            }
+            recentListContainer.addView(buildRecentRow(item, idx))
         }
     }
 
@@ -2641,22 +3041,99 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 
-    // --- Recent Row & Long-Press Menu ---
+    // --- Recent Row, Multi-Select Actions & Native Bottom Sheets ---
 
-    private fun buildRecentRow(item: RecentDownload): View {
+    private fun mediaIconRes(kind: MediaKind): Int = when (kind) {
+        MediaKind.AUDIO -> R.drawable.ic_audio
+        MediaKind.PHOTO -> R.drawable.ic_photo
+        MediaKind.VIDEO -> R.drawable.ic_play
+    }
+
+    private fun recentMetaLine(item: RecentDownload): String {
+        val defaultExt = when (item.kind) {
+            MediaKind.AUDIO -> "MP3"
+            MediaKind.PHOTO -> "JPG"
+            MediaKind.VIDEO -> "MP4"
+        }
+        val extBadge = item.filePath.substringAfterLast('.', defaultExt).uppercase().take(4)
+        return listOf(
+            extBadge,
+            UiKit.formatFileSize(item.fileSizeBytes),
+            UiKit.formatRelativeTime(item.timestampMs)
+        ).filter { it.isNotEmpty() }.joinToString(" · ")
+    }
+
+    private fun buildRecentRow(item: RecentDownload, indexInList: Int): View {
+        val isSelected = recentSelectionMode && item.id in selectedRecentIds
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8.5f), 0, dp(8.5f))
+            if (recentSelectionMode) {
+                background = UiKit.pillBg(
+                    this@MainActivity,
+                    if (isSelected) palette.accentSoft else Color.TRANSPARENT,
+                    12f
+                )
+                setPadding(dp(8f), dp(8f), dp(8f), dp(8f))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    if (indexInList > 0) topMargin = dp(3f)
+                }
+            } else {
+                setPadding(0, dp(8.5f), 0, dp(8.5f))
+            }
             setOnClickListener {
                 Haptics.perform(this@MainActivity, Haptics.Kind.TICK)
-                openMedia(item)
+                if (recentSelectionMode) {
+                    if (!selectedRecentIds.remove(item.id)) {
+                        selectedRecentIds.add(item.id)
+                    }
+                    renderFilteredRecents(DownloadRepository.recentDownloads)
+                } else {
+                    openMedia(item)
+                }
             }
             setOnLongClickListener {
                 Haptics.perform(this@MainActivity, Haptics.Kind.CLICK)
-                showRecentMenu(item)
+                if (recentSelectionMode) {
+                    if (!selectedRecentIds.remove(item.id)) {
+                        selectedRecentIds.add(item.id)
+                    }
+                    renderFilteredRecents(DownloadRepository.recentDownloads)
+                } else {
+                    showRecentMenu(item)
+                }
                 true
             }
+        }
+
+        if (recentSelectionMode) {
+            val ringStroke = if (palette.isDark) Color.parseColor("#475B80") else Color.parseColor("#9EB0C9")
+            val checkCircle = FrameLayout(this).apply {
+                background = if (isSelected) {
+                    UiKit.pillBg(this@MainActivity, palette.accent, 999f)
+                } else {
+                    UiKit.borderedRoundedBg(this@MainActivity, palette.inputBg, ringStroke, 999f).apply {
+                        setStroke(dp(1.5f).coerceAtLeast(2), ringStroke)
+                    }
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(22f), dp(22f)).apply {
+                    marginEnd = dp(11f)
+                }
+                if (isSelected) {
+                    addView(ImageView(context).apply {
+                        setImageResource(R.drawable.ic_check)
+                        setColorFilter(palette.onAccent)
+                        layoutParams = FrameLayout.LayoutParams(dp(13f), dp(13f), Gravity.CENTER)
+                    })
+                    scaleX = 0.82f
+                    scaleY = 0.82f
+                    animate().scaleX(1f).scaleY(1f).setDuration(140L).start()
+                }
+            }
+            row.addView(checkCircle)
         }
 
         val thumbFrame = FrameLayout(this).apply {
@@ -2669,13 +3146,7 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
             layoutParams = LinearLayout.LayoutParams(dp(42f), dp(42f)).apply { marginEnd = dp(11f) }
         }
         val fallback = ImageView(this).apply {
-            setImageResource(
-                when (item.kind) {
-                    MediaKind.AUDIO -> R.drawable.ic_audio
-                    MediaKind.PHOTO -> R.drawable.ic_photo
-                    MediaKind.VIDEO -> R.drawable.ic_play
-                }
-            )
+            setImageResource(mediaIconRes(item.kind))
             setColorFilter(palette.accent)
             layoutParams = FrameLayout.LayoutParams(dp(18f), dp(18f), Gravity.CENTER)
         }
@@ -2696,7 +3167,7 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
         val infoCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(6f)
+                if (!recentSelectionMode) marginEnd = dp(6f)
             }
         }
         infoCol.addView(TextView(this).apply {
@@ -2707,19 +3178,8 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         })
-        val defaultExt = when (item.kind) {
-            MediaKind.AUDIO -> "MP3"
-            MediaKind.PHOTO -> "JPG"
-            MediaKind.VIDEO -> "MP4"
-        }
-        val extBadge = item.filePath.substringAfterLast('.', defaultExt).uppercase().take(4)
-        val metaLine = listOf(
-            extBadge,
-            UiKit.formatFileSize(item.fileSizeBytes),
-            UiKit.formatRelativeTime(item.timestampMs)
-        ).filter { it.isNotEmpty() }.joinToString(" · ")
         infoCol.addView(TextView(this).apply {
-            text = metaLine
+            text = recentMetaLine(item)
             setTextColor(palette.textSecondary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
             fontFeatureSettings = "tnum"
@@ -2728,41 +3188,49 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
             setPadding(0, dp(2f), 0, 0)
         })
 
-        val shareBtn = makeCompactIconButton(R.drawable.ic_share, palette.textSecondary) {
-            Haptics.perform(this, Haptics.Kind.TICK)
-            shareMedia(item)
-        }
-        val deleteBtn = makeCompactIconButton(R.drawable.ic_delete, palette.textSecondary) {
-            Haptics.perform(this, Haptics.Kind.CLICK)
-            MediaStoreSaver.deleteMedia(this, item)
-            DownloadRepository.removeRecent(this, item.id)
-            Toast.makeText(this, "Deleted", Toast.LENGTH_SHORT).show()
-        }
-
         row.addView(thumbFrame)
         row.addView(infoCol)
-        row.addView(shareBtn)
-        row.addView(deleteBtn)
+
+        if (!recentSelectionMode) {
+            val shareBtn = makeCompactIconButton(R.drawable.ic_share, palette.textSecondary) {
+                Haptics.perform(this, Haptics.Kind.TICK)
+                shareMedia(item)
+            }
+            val deleteBtn = makeCompactIconButton(R.drawable.ic_delete, palette.textSecondary) {
+                Haptics.perform(this, Haptics.Kind.CLICK)
+                MediaStoreSaver.deleteMedia(this, item)
+                DownloadRepository.removeRecent(this, item.id)
+                Toast.makeText(this, "Deleted", Toast.LENGTH_SHORT).show()
+            }
+            row.addView(shareBtn)
+            row.addView(deleteBtn)
+        }
         return row
     }
 
     private fun showRecentMenu(item: RecentDownload) {
-        val options = ArrayList<String>().apply {
-            add("Open")
-            add("Share")
-            if (item.sourceUrl.isNotBlank()) {
-                if (item.kind == MediaKind.VIDEO) add("Re-download as Audio (MP3)")
-                add("Copy source link")
-            }
-            add("Delete")
-        }
-        AlertDialog.Builder(this)
-            .setTitle(item.title)
-            .setItems(options.toTypedArray()) { _, which ->
-                when (options[which]) {
-                    "Open" -> openMedia(item)
-                    "Share" -> shareMedia(item)
-                    "Re-download as Audio (MP3)" -> {
+        val actions = ArrayList<SheetAction>()
+        actions.add(
+            SheetAction(
+                label = "Open",
+                iconRes = mediaIconRes(item.kind),
+                onClick = { openMedia(item) }
+            )
+        )
+        actions.add(
+            SheetAction(
+                label = "Share",
+                iconRes = R.drawable.ic_share,
+                onClick = { shareMedia(item) }
+            )
+        )
+        if (item.sourceUrl.isNotBlank() && item.kind == MediaKind.VIDEO) {
+            actions.add(
+                SheetAction(
+                    label = "Re-download as Audio (MP3)",
+                    iconRes = R.drawable.ic_audio,
+                    subtitle = "Save original audio track as MP3",
+                    onClick = {
                         requestOptionalNotificationPermissionOnce()
                         DownloadService.enqueue(
                             context = this,
@@ -2774,20 +3242,214 @@ class MainActivity : Activity(), DownloadRepository.Listener, AppUpdater.Listene
                             thumbPath = item.thumbnailPath
                         )
                     }
-                    "Copy source link" -> {
+                )
+            )
+        }
+        if (item.sourceUrl.isNotBlank()) {
+            actions.add(
+                SheetAction(
+                    label = "Copy source link",
+                    iconRes = R.drawable.ic_link,
+                    subtitle = UrlExtractor.hostLabel(item.sourceUrl),
+                    onClick = {
                         val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
                         cm?.setPrimaryClip(ClipData.newPlainText("link", item.sourceUrl))
                         prefs.lastDismissedClipboardUrl = item.sourceUrl
                         Toast.makeText(this, "Link copied", Toast.LENGTH_SHORT).show()
                     }
-                    "Delete" -> {
-                        MediaStoreSaver.deleteMedia(this, item)
-                        DownloadRepository.removeRecent(this, item.id)
-                        Toast.makeText(this, "Deleted", Toast.LENGTH_SHORT).show()
+                )
+            )
+        }
+        if (DownloadRepository.recentDownloads.size >= 2) {
+            actions.add(
+                SheetAction(
+                    label = "Select multiple",
+                    iconRes = R.drawable.ic_check,
+                    subtitle = "Share, copy links, or delete items",
+                    onClick = { enterRecentSelectionMode(initialSelectedId = item.id) }
+                )
+            )
+        }
+        actions.add(
+            SheetAction(
+                label = "Delete",
+                iconRes = R.drawable.ic_delete,
+                destructive = true,
+                onClick = {
+                    MediaStoreSaver.deleteMedia(this, item)
+                    DownloadRepository.removeRecent(this, item.id)
+                    Toast.makeText(this, "Deleted", Toast.LENGTH_SHORT).show()
+                }
+            )
+        )
+
+        UiKit.showBottomSheet(
+            context = this,
+            palette = palette,
+            title = item.title,
+            subtitle = recentMetaLine(item),
+            thumbPath = item.thumbnailPath,
+            fallbackIconRes = mediaIconRes(item.kind),
+            actions = actions
+        )
+    }
+
+    private fun showQueueSheet(titles: List<String>) {
+        val listLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(2f), dp(2f), dp(2f), dp(4f))
+        }
+        titles.forEachIndexed { idx, title ->
+            if (idx > 0) {
+                listLayout.addView(UiKit.makeDivider(this, palette))
+            }
+            val itemRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(2f), dp(10f), dp(2f), dp(10f))
+            }
+            itemRow.addView(TextView(this).apply {
+                text = "${idx + 1}"
+                gravity = Gravity.CENTER
+                setTextColor(palette.accent)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                fontFeatureSettings = "tnum"
+                background = UiKit.pillBg(this@MainActivity, palette.accentSoft, 8f)
+                layoutParams = LinearLayout.LayoutParams(dp(24f), dp(24f)).apply {
+                    marginEnd = dp(11f)
+                }
+            })
+            itemRow.addView(TextView(this).apply {
+                text = title
+                setTextColor(palette.textPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            listLayout.addView(itemRow)
+        }
+
+        UiKit.showBottomSheet(
+            context = this,
+            palette = palette,
+            title = "Queued (${titles.size})",
+            subtitle = "Items download automatically in order",
+            customContent = listLayout,
+            secondaryLabel = "Close",
+            primaryLabel = "Clear Queue",
+            primaryDestructive = true,
+            onPrimary = {
+                DownloadService.clearQueue(this)
+                Toast.makeText(this, "Queue cleared", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    private fun shareSelectedRecents() {
+        val selected = DownloadRepository.recentDownloads.filter { it.id in selectedRecentIds }
+        if (selected.isEmpty()) return
+        val uris = ArrayList<Uri>(selected.size)
+        selected.forEach { item ->
+            try {
+                uris.add(Uri.parse(item.mediaUri))
+            } catch (_: Throwable) {
+            }
+        }
+        if (uris.isEmpty()) {
+            Toast.makeText(this, "Unable to share selected files", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val commonMime = when {
+            selected.size == 1 -> selected.first().mimeType.ifBlank { "*/*" }
+            selected.all { it.mimeType.startsWith("image/") } -> "image/*"
+            selected.all { it.mimeType.startsWith("video/") } -> "video/*"
+            selected.all { it.mimeType.startsWith("audio/") } -> "audio/*"
+            else -> "*/*"
+        }
+        try {
+            val intent = if (uris.size == 1) {
+                Intent(Intent.ACTION_SEND).apply {
+                    type = commonMime
+                    putExtra(Intent.EXTRA_STREAM, uris.first())
+                    clipData = ClipData.newRawUri("media", uris.first())
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            } else {
+                Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                    type = commonMime
+                    putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                    val clip = ClipData.newRawUri("media", uris.first())
+                    for (i in 1 until uris.size) {
+                        clip.addItem(ClipData.Item(uris[i]))
                     }
+                    clipData = clip
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
             }
-            .show()
+            startActivity(Intent.createChooser(intent, if (uris.size == 1) "Share" else "Share ${uris.size} items"))
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Unable to share selected files", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun copySelectedLinks() {
+        val links = DownloadRepository.recentDownloads
+            .filter { it.id in selectedRecentIds && it.sourceUrl.isNotBlank() }
+            .map { it.sourceUrl }
+            .distinct()
+        if (links.isEmpty()) {
+            Toast.makeText(this, "No source links in selection", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val joined = links.joinToString("\n")
+        val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText(if (links.size == 1) "link" else "links", joined))
+        prefs.lastDismissedClipboardUrl = joined
+        Toast.makeText(
+            this,
+            if (links.size == 1) "Link copied" else "${links.size} links copied",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun confirmDeleteSelectedRecents() {
+        val selected = DownloadRepository.recentDownloads.filter { it.id in selectedRecentIds }
+        if (selected.isEmpty()) return
+        val count = selected.size
+        val sizeStr = UiKit.formatFileSize(selected.sumOf { it.fileSizeBytes })
+        val title = if (count == 1) "Delete 1 item?" else "Delete $count items?"
+        val noun = if (count == 1) "this file" else "these files"
+        val sizeClause = if (sizeStr.isNotEmpty()) " ($sizeStr)" else ""
+        val message = "Deletes $noun$sizeClause from your device and Recent history."
+
+        UiKit.showConfirmSheet(
+            context = this,
+            palette = palette,
+            title = title,
+            message = message,
+            confirmLabel = if (count == 1) "Delete" else "Delete ($count)",
+            cancelLabel = "Cancel",
+            destructive = true
+        ) {
+            val idsToDelete = selected.mapTo(HashSet()) { it.id }
+            val appCtx = applicationContext
+            Thread {
+                MediaStoreSaver.deleteMediaBatch(appCtx, selected)
+                DownloadRepository.removeRecents(appCtx, idsToDelete)
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        exitRecentSelectionMode()
+                        Toast.makeText(
+                            this,
+                            if (count == 1) "Deleted" else "Deleted $count items",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }.start()
+        }
     }
 
     // --- Small Helpers ---

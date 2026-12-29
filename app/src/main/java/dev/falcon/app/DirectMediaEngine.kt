@@ -26,9 +26,9 @@ import java.util.concurrent.atomic.AtomicReference
 
 /**
  * High-speed native Kotlin multi-connection Turbo Downloader & hardware/FFmpeg muxer (Falcon v1.0.0):
- * - 6 parallel HTTP/TLS keep-alive workers with dynamic work-stealing 1.5 MB chunks (IDM-style!)
+ * - 8 parallel HTTP/TLS keep-alive workers with dynamic work-stealing 1.5 MB chunks (IDM-style!)
  *   saturating full Wi-Fi/5G bandwidth even when ISPs/CDNs cap single-connection throughput
- * - Independent RandomAccessFile handles per worker -> zero RAM bloat (only ~384 KB buffer total)
+ * - Independent RandomAccessFile handles per worker -> zero RAM bloat (only ~512 KB buffer total)
  *   even on multi-GB 4K videos
  * - True chunk-level Pause & Resume via lightweight `.chunks` sidecar bitmap
  * - Instant zero-process Android MediaMuxer for H.264 MP4 + AAC M4A (< 0.3s)
@@ -46,7 +46,7 @@ object DirectMediaEngine {
     private const val MAX_CHUNK_RETRIES = 3
 
     init {
-        // Keep all 6+ parallel TLS connections to YouTube/X/Instagram CDNs warm across chunks!
+        // Keep all 8 parallel TLS connections to YouTube/X/Instagram CDNs warm across chunks!
         try {
             System.setProperty("http.keepAlive", "true")
             System.setProperty("http.maxConnections", "16")
@@ -61,6 +61,21 @@ object DirectMediaEngine {
     private val activeConnections = CopyOnWriteArraySet<HttpURLConnection>()
     private val abortExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "fl-net-abort").apply { isDaemon = true }
+    }
+
+    /**
+     * Registers an external HTTP connection (e.g. direct photo/slide downloads) so Pause/Cancel
+     * immediately disconnects it off the main thread.
+     */
+    fun trackConnection(conn: HttpURLConnection) {
+        activeConnections.add(conn)
+    }
+
+    /**
+     * Unregisters a previously tracked HTTP connection when it completes or fails.
+     */
+    fun untrackConnection(conn: HttpURLConnection) {
+        activeConnections.remove(conn)
     }
 
     /**
@@ -404,10 +419,29 @@ object DirectMediaEngine {
     }
 
     private fun saveCompletedChunks(metaFile: File, totalBytes: Long, completed: Set<Int>) {
+        val tmpFile = File(metaFile.parentFile, "${metaFile.name}.tmp")
         try {
             val text = "$totalBytes\n${completed.joinToString(",")}"
-            metaFile.writeText(text, Charsets.UTF_8)
+            FileOutputStream(tmpFile, false).use { out ->
+                out.write(text.toByteArray(Charsets.UTF_8))
+                out.flush()
+                try {
+                    out.fd.sync()
+                } catch (_: Throwable) {
+                }
+            }
+            if (!tmpFile.renameTo(metaFile)) {
+                metaFile.delete()
+                if (!tmpFile.renameTo(metaFile)) {
+                    tmpFile.copyTo(metaFile, overwrite = true)
+                    tmpFile.delete()
+                }
+            }
         } catch (_: Throwable) {
+            try {
+                tmpFile.delete()
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -561,11 +595,15 @@ object DirectMediaEngine {
 
         if (isH264Mp4 && isAacM4a) {
             try {
-                muxWithAndroidMediaMuxer(videoFile, audioFile, outFile)
-                if (outFile.exists() && outFile.length() > videoFile.length() * 8L / 10L) {
-                    Log.i(TAG, "MediaMuxer merged in ${System.currentTimeMillis() - t0}ms (${outFile.length()} bytes)")
+                val (videoSamples, audioSamples) = muxWithAndroidMediaMuxer(videoFile, audioFile, outFile)
+                if (videoSamples > 0 && audioSamples > 0 &&
+                    outFile.exists() && outFile.length() > videoFile.length() * 95L / 100L
+                ) {
+                    Log.i(TAG, "MediaMuxer merged in ${System.currentTimeMillis() - t0}ms (${outFile.length()} bytes, v=$videoSamples, a=$audioSamples)")
                     return
                 }
+                Log.w(TAG, "MediaMuxer sanity check failed (size=${outFile.length()}, vSize=${videoFile.length()}, v=$videoSamples, a=$audioSamples), falling back to native FFmpeg")
+                outFile.delete()
             } catch (t: Throwable) {
                 Log.w(TAG, "MediaMuxer fallback to native FFmpeg: ${t.message}")
                 outFile.delete()
@@ -664,37 +702,54 @@ object DirectMediaEngine {
         if (fmt == "m4a" || inputMime.contains("audio/mp4", ignoreCase = true)) {
             val outFile = File(outDir, "$safeTitle.m4a")
             val isAlreadyM4a = inputMime.contains("audio/mp4", ignoreCase = true)
-            val args = ArrayList<String>().apply {
-                addAll(listOf("-y", "-hide_banner", "-loglevel", "error", "-i", inputFile.absolutePath))
-                if (hasThumb) {
-                    addAll(listOf("-i", thumbFile!!.absolutePath))
-                    addAll(listOf("-map", "0:a:0", "-map", "1:v:0"))
-                    addAll(listOf("-c:v", "mjpeg", "-disposition:v:0", "attached_pic"))
-                } else {
-                    add("-vn")
+            val isMp4Container = inputMime.contains("video/mp4", ignoreCase = true)
+            val canTryCopy = isAlreadyM4a || isMp4Container
+
+            fun buildM4aArgs(copyAudio: Boolean, withCover: Boolean): List<String> =
+                ArrayList<String>().apply {
+                    addAll(listOf("-y", "-hide_banner", "-loglevel", "error", "-i", inputFile.absolutePath))
+                    if (withCover) {
+                        addAll(listOf("-i", thumbFile!!.absolutePath))
+                        addAll(listOf("-map", "0:a:0", "-map", "1:v:0"))
+                        addAll(listOf("-c:v", "mjpeg", "-disposition:v:0", "attached_pic"))
+                    } else {
+                        addAll(listOf("-map", "0:a:0", "-vn"))
+                    }
+                    if (copyAudio) {
+                        addAll(listOf("-c:a", "copy"))
+                    } else {
+                        addAll(listOf("-c:a", "aac", "-b:a", "192k"))
+                    }
+                    if (title.isNotBlank()) addAll(listOf("-metadata", "title=$title"))
+                    if (uploader.isNotBlank()) addAll(listOf("-metadata", "artist=$uploader"))
+                    addAll(listOf("-movflags", "+faststart", outFile.absolutePath))
                 }
+
+            if (canTryCopy) {
+                if (runNativeFfmpeg(context, buildM4aArgs(copyAudio = true, withCover = hasThumb)) &&
+                    outFile.exists() && outFile.length() > 1024L
+                ) {
+                    Log.i(TAG, "Native FFmpeg M4A copy done in ${System.currentTimeMillis() - t0}ms")
+                    return outFile
+                }
+                outFile.delete()
                 if (isAlreadyM4a) {
-                    addAll(listOf("-c:a", "copy"))
-                } else {
-                    addAll(listOf("-c:a", "aac", "-b:a", "192k"))
+                    inputFile.copyTo(outFile, overwrite = true)
+                    return outFile
                 }
-                if (title.isNotBlank()) addAll(listOf("-metadata", "title=$title"))
-                if (uploader.isNotBlank()) addAll(listOf("-metadata", "artist=$uploader"))
-                addAll(listOf("-movflags", "+faststart", outFile.absolutePath))
             }
-            if (runNativeFfmpeg(context, args) && outFile.exists() && outFile.length() > 1024L) {
-                Log.i(TAG, "Native FFmpeg M4A done in ${System.currentTimeMillis() - t0}ms")
+
+            if (runNativeFfmpeg(context, buildM4aArgs(copyAudio = false, withCover = hasThumb)) &&
+                outFile.exists() && outFile.length() > 1024L
+            ) {
+                Log.i(TAG, "Native FFmpeg M4A AAC done in ${System.currentTimeMillis() - t0}ms")
                 return outFile
             }
             outFile.delete()
-            if (isAlreadyM4a) {
-                inputFile.copyTo(outFile, overwrite = true)
-                return outFile
-            }
             val cleanArgs = listOf(
                 "-y", "-hide_banner", "-loglevel", "error",
                 "-i", inputFile.absolutePath,
-                "-vn", "-c:a", "aac", "-b:a", "192k",
+                "-map", "0:a:0", "-vn", "-c:a", "aac", "-b:a", "192k",
                 "-movflags", "+faststart",
                 outFile.absolutePath
             )
@@ -728,7 +783,7 @@ object DirectMediaEngine {
         return fallback
     }
 
-    private fun muxWithAndroidMediaMuxer(videoFile: File, audioFile: File, outFile: File) {
+    private fun muxWithAndroidMediaMuxer(videoFile: File, audioFile: File, outFile: File): Pair<Int, Int> {
         val vExt = MediaExtractor()
         val aExt = MediaExtractor()
         var muxer: MediaMuxer? = null
@@ -773,10 +828,14 @@ object DirectMediaEngine {
             val buf = ByteBuffer.allocateDirect(maxInput)
             val info = MediaCodec.BufferInfo()
 
-            copySamples(vExt, muxer, vTrackDst, buf, info)
-            copySamples(aExt, muxer, aTrackDst, buf, info)
+            val videoSamples = copySamples(vExt, muxer, vTrackDst, buf, info)
+            val audioSamples = copySamples(aExt, muxer, aTrackDst, buf, info)
+            if (videoSamples <= 0 || audioSamples <= 0) {
+                throw IOException("Empty track copied during mux (videoSamples=$videoSamples, audioSamples=$audioSamples)")
+            }
 
             muxer.stop()
+            return videoSamples to audioSamples
         } finally {
             try { muxer?.release() } catch (_: Throwable) {}
             try { vExt.release() } catch (_: Throwable) {}
@@ -798,7 +857,8 @@ object DirectMediaEngine {
         dstTrack: Int,
         buf: ByteBuffer,
         info: MediaCodec.BufferInfo
-    ) {
+    ): Int {
+        var count = 0
         while (true) {
             buf.clear()
             val sampleSize = extractor.readSampleData(buf, 0)
@@ -816,8 +876,10 @@ object DirectMediaEngine {
             }
             info.flags = codecFlags
             muxer.writeSampleData(dstTrack, buf, info)
+            count++
             extractor.advance()
         }
+        return count
     }
 
     private fun runNativeFfmpeg(context: Context, args: List<String>): Boolean {

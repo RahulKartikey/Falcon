@@ -93,7 +93,10 @@ object DownloadRepository {
                         phase = DownloadPhase.PAUSED,
                         progress = paused.progress,
                         statusNote = paused.reason,
-                        thumbnailPath = paused.thumbnailPath
+                        thumbnailPath = paused.thumbnailPath,
+                        queuedTitles = Prefs.parsePendingBatchTitles(paused.pendingBatchJson),
+                        batchIndex = paused.batchIndex,
+                        batchTotal = paused.batchTotal
                     )
                 }
             }
@@ -143,6 +146,20 @@ object DownloadRepository {
         ensureLoaded(context)
         val updated = synchronized(this) {
             val next = recentDownloads.filter { it.id != id }
+            recentDownloads = next
+            Prefs(context).saveRecentDownloads(next)
+            next
+        }
+        postMain {
+            listeners.forEach { it.onRecentsChanged(updated) }
+        }
+    }
+
+    fun removeRecents(context: Context, ids: Set<String>) {
+        if (ids.isEmpty()) return
+        ensureLoaded(context)
+        val updated = synchronized(this) {
+            val next = recentDownloads.filterNot { it.id in ids }
             recentDownloads = next
             Prefs(context).saveRecentDownloads(next)
             next

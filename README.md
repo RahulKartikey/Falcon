@@ -17,7 +17,7 @@
 
 <br /><br />
 
-**[Download Latest APK](https://github.com/RahulKartikey/Falcon/releases/latest)** · **Falcon v1.0.0**
+**[Download Latest APK](https://github.com/RahulKartikey/Falcon/releases/latest)** · **Falcon v1.1.0**
 
 </div>
 
@@ -32,7 +32,7 @@
 - **True Pause & Resume** — Chunk-level byte-offset Pause & Resume (plus automatic pause on Wi-Fi/5G drop) across both the Turbo Native Engine and `yt-dlp`.
 - **Built-In Clip Trimmer (`Trim`), Cover Art, SponsorBlock & `CC` Subtitles** — Validated `MM:SS` clip trimming, auto-embedded MP3/M4A tags & cover art, optional YouTube sponsor skipping, and contextual subtitles.
 - **Unified One-Tap Updates** — Single clean **Updates** control in the left drawer keeps both Falcon (GitHub Releases) and the background downloader core fresh automatically.
-- **Flagship Minimal Craft** — Geometric Obsidian/Sapphire adaptive falcon icon, Dark/Light transparent `falcon` wordmark, silky 1:1 velocity-tracked swipe drawer, GPU `PillProgressBar`, and async haptics.
+- **Flagship Minimal Craft** — Geometric Obsidian/Sapphire adaptive falcon icon, Dark/Light transparent `falcon` wordmark, rounded native bottom sheets, multi-select Recent Downloads (batch share, copy links & delete), pinch-to-zoom photo gallery, silky 1:1 velocity-tracked swipe drawer, GPU `PillProgressBar`, and async haptics.
 
 ---
 

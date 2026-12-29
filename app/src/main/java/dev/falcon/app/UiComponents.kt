@@ -2,6 +2,8 @@ package dev.falcon.app
 
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.Dialog
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
@@ -13,22 +15,32 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.util.LruCache
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.Window
+import android.view.WindowInsets
+import android.view.WindowManager
 import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import java.io.File
@@ -190,41 +202,77 @@ class PillProgressBarView(
     }
 }
 
+data class SheetAction(
+    val label: String,
+    val iconRes: Int,
+    val subtitle: String? = null,
+    val destructive: Boolean = false,
+    val onClick: () -> Unit
+)
+
 object ThumbLoader {
-    private val cache = object : LruCache<String, Bitmap>(32) {}
+    private val maxCacheBytes = minOf(
+        24 * 1024 * 1024,
+        (Runtime.getRuntime().maxMemory() / 8L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    ).coerceAtLeast(4 * 1024 * 1024)
+
+    private val cache = object : LruCache<String, Bitmap>(maxCacheBytes) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
+    }
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "fl-thumb-ui").apply { isDaemon = true }
     }
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    fun load(path: String?, imageView: ImageView, onResult: (Boolean) -> Unit = {}) {
-        imageView.tag = path
+    fun load(
+        path: String?,
+        imageView: ImageView,
+        maxDimPx: Int = 360,
+        onResult: (Boolean) -> Unit = {}
+    ) {
+        val safeMaxDim = maxDimPx.coerceAtLeast(64)
         if (path.isNullOrBlank()) {
+            imageView.tag = null
             imageView.setImageBitmap(null)
             onResult(false)
             return
         }
-        val cached = cache.get(path)
+        val cacheKey = "$path#$safeMaxDim"
+        imageView.tag = cacheKey
+        val cached = cache.get(cacheKey)
         if (cached != null && !cached.isRecycled) {
             imageView.setImageBitmap(cached)
             onResult(true)
             return
         }
         executor.execute {
-            val bmp = try {
+            val bmp = cache.get(cacheKey)?.takeUnless { it.isRecycled } ?: try {
                 val f = File(path)
-                if (f.exists() && f.length() > 0) BitmapFactory.decodeFile(path) else null
+                if (f.exists() && f.length() > 0) decodeSampled(path, safeMaxDim) else null
             } catch (_: Throwable) {
                 null
             }
-            if (bmp != null) cache.put(path, bmp)
+            if (bmp != null) cache.put(cacheKey, bmp)
             mainHandler.post {
-                if (imageView.tag == path) {
+                if (imageView.tag == cacheKey) {
                     imageView.setImageBitmap(bmp)
                     onResult(bmp != null)
                 }
             }
         }
+    }
+
+    private fun decodeSampled(path: String, maxDimPx: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+        var inSampleSize = 1
+        while (maxSide / inSampleSize > maxDimPx * 1.5f) {
+            inSampleSize *= 2
+        }
+        val opts = BitmapFactory.Options().apply { this.inSampleSize = inSampleSize }
+        return BitmapFactory.decodeFile(path, opts)
     }
 }
 
@@ -451,6 +499,581 @@ object UiKit {
                 this.bottomMargin = context.dp(bottomMargin)
             }
         }
+    }
+
+    fun makeRippleRoundedBg(
+        context: Context,
+        fillColor: Int,
+        rippleColor: Int,
+        cornerDp: Float = 13f,
+        strokeColor: Int? = null
+    ): RippleDrawable {
+        val content = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = context.dpF(cornerDp)
+            setColor(fillColor)
+            if (strokeColor != null) {
+                setStroke(context.dp(1f).coerceAtLeast(1), strokeColor)
+            }
+        }
+        val mask = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = context.dpF(cornerDp)
+            setColor(Color.WHITE)
+        }
+        return RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    @Suppress("DEPRECATION")
+    fun showBottomSheet(
+        context: Context,
+        palette: ThemePalette,
+        title: String? = null,
+        subtitle: String? = null,
+        thumbPath: String? = null,
+        fallbackIconRes: Int? = null,
+        fallbackIconDestructive: Boolean = false,
+        actions: List<SheetAction> = emptyList(),
+        customContent: View? = null,
+        primaryLabel: String? = null,
+        primaryDestructive: Boolean = false,
+        onPrimary: (() -> Unit)? = null,
+        secondaryLabel: String? = null,
+        onSecondary: (() -> Unit)? = null
+    ): Dialog {
+        val sheetInterpolator = PathInterpolator(0.2f, 0.95f, 0.25f, 1f)
+        val dismissInterpolator = PathInterpolator(0.4f, 0f, 1f, 1f)
+        var isDismissing = false
+        lateinit var root: FrameLayout
+        lateinit var scrim: View
+        lateinit var sheet: LinearLayout
+
+        lateinit var dialog: Dialog
+        fun animateDismiss(afterDismiss: (() -> Unit)? = null) {
+            if (isDismissing) return
+            isDismissing = true
+            scrim.animate().cancel()
+            sheet.animate().cancel()
+            scrim.animate()
+                .alpha(0f)
+                .setDuration(155L)
+                .start()
+            val targetY = (sheet.height.toFloat().coerceAtLeast(context.dpF(220f))) * 0.85f
+            sheet.animate()
+                .translationY(targetY)
+                .alpha(0.65f)
+                .setDuration(165L)
+                .setInterpolator(dismissInterpolator)
+                .withEndAction {
+                    try {
+                        if (dialog.isShowing) dialog.dismiss()
+                    } catch (_: Throwable) {
+                    }
+                    afterDismiss?.invoke()
+                }
+                .start()
+        }
+
+        dialog = object : Dialog(context, android.R.style.Theme_Translucent_NoTitleBar) {
+            override fun cancel() {
+                animateDismiss()
+            }
+        }
+
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+            clearFlags(
+                WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS or
+                    WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION
+            )
+            statusBarColor = Color.TRANSPARENT
+            navigationBarColor = Color.TRANSPARENT
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                isNavigationBarContrastEnforced = false
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setDecorFitsSystemWindows(false)
+                attributes = attributes.apply {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                }
+                insetsController?.let { ic ->
+                    val navFlag = android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                    if (!palette.isDark) {
+                        ic.setSystemBarsAppearance(navFlag, navFlag)
+                    } else {
+                        ic.setSystemBarsAppearance(0, navFlag)
+                    }
+                }
+            } else {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    attributes = attributes.apply {
+                        layoutInDisplayCutoutMode =
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    }
+                }
+                var flags = decorView.systemUiVisibility
+                if (!palette.isDark && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    flags = flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    flags = flags and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+                }
+                decorView.systemUiVisibility = flags
+            }
+        }
+
+        root = FrameLayout(context).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        scrim = View(context).apply {
+            setBackgroundColor(Color.argb(if (palette.isDark) 172 else 112, 4, 8, 16))
+            alpha = 0f
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener { animateDismiss() }
+        }
+        root.addView(scrim)
+
+        val topRadius = context.dpF(24f)
+        val strokePx = context.dp(1f).coerceAtLeast(1)
+        val panelFill = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadii = floatArrayOf(topRadius, topRadius, topRadius, topRadius, 0f, 0f, 0f, 0f)
+            setColor(palette.panelBg)
+            setStroke(strokePx, palette.panelBorder)
+        }
+        val sheetBg = LayerDrawable(arrayOf(panelFill)).apply {
+            setLayerInset(0, -strokePx, 0, -strokePx, -strokePx)
+        }
+
+        val hPadBase = context.dp(16f)
+        val bottomPadBase = context.dp(14f)
+        val maxSheetWidth = context.dp(480f)
+        val screenW = context.resources.displayMetrics.widthPixels
+
+        sheet = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            isClickable = true
+            isFocusable = true
+            background = sheetBg
+            elevation = context.dpF(20f)
+            setPadding(hPadBase, context.dp(10f), hPadBase, bottomPadBase)
+            layoutParams = FrameLayout.LayoutParams(
+                minOf(screenW, maxSheetWidth),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            )
+        }
+
+        // Top drag handle pill
+        val handle = View(context).apply {
+            background = pillBg(
+                context,
+                if (palette.isDark) Color.argb(76, 255, 255, 255) else Color.argb(48, 12, 24, 41),
+                999f
+            )
+            layoutParams = LinearLayout.LayoutParams(context.dp(38f), context.dp(4f)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = context.dp(12f)
+            }
+        }
+        sheet.addView(handle)
+
+        // Optional header with thumbnail/icon + title + subtitle
+        if (!title.isNullOrBlank() || !subtitle.isNullOrBlank()) {
+            val header = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(context.dp(4f), context.dp(2f), context.dp(4f), context.dp(2f))
+            }
+            if (!thumbPath.isNullOrBlank() || fallbackIconRes != null) {
+                val thumbBox = FrameLayout(context).apply {
+                    background = pillBg(
+                        context,
+                        if (fallbackIconDestructive) palette.dangerSoft else palette.segmentBg,
+                        12f
+                    )
+                    applyRoundedClip(this, 12f)
+                    layoutParams = LinearLayout.LayoutParams(context.dp(44f), context.dp(44f)).apply {
+                        marginEnd = context.dp(12f)
+                    }
+                }
+                val fallbackIv = ImageView(context).apply {
+                    if (fallbackIconRes != null) setImageResource(fallbackIconRes)
+                    setColorFilter(if (fallbackIconDestructive) palette.danger else palette.accent)
+                    layoutParams = FrameLayout.LayoutParams(context.dp(20f), context.dp(20f), Gravity.CENTER)
+                }
+                thumbBox.addView(fallbackIv)
+                if (!thumbPath.isNullOrBlank()) {
+                    val thumbIv = ImageView(context).apply {
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        visibility = View.GONE
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                    thumbBox.addView(thumbIv)
+                    ThumbLoader.load(thumbPath, thumbIv, maxDimPx = 180) { loaded ->
+                        thumbIv.visibility = if (loaded) View.VISIBLE else View.GONE
+                        fallbackIv.visibility = if (loaded) View.GONE else View.VISIBLE
+                    }
+                }
+                header.addView(thumbBox)
+            }
+            val metaCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            if (!title.isNullOrBlank()) {
+                metaCol.addView(TextView(context).apply {
+                    text = title
+                    setTextColor(palette.textPrimary)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+            }
+            if (!subtitle.isNullOrBlank()) {
+                metaCol.addView(TextView(context).apply {
+                    text = subtitle
+                    setTextColor(palette.textSecondary)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f)
+                    fontFeatureSettings = "tnum"
+                    maxLines = if (title.isNullOrBlank()) 4 else 3
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, if (title.isNullOrBlank()) 0 else context.dp(2.5f), 0, 0)
+                })
+            }
+            header.addView(metaCol)
+            sheet.addView(header)
+
+            if (actions.isNotEmpty() || customContent != null) {
+                sheet.addView(makeDivider(context, palette, topMargin = 12f, bottomMargin = 6f))
+            }
+        }
+
+        // Optional custom content wrapped in a height-capped ScrollView
+        if (customContent != null) {
+            val maxContentH = (context.resources.displayMetrics.heightPixels * 0.48f).roundToInt()
+            val scroller = object : ScrollView(context) {
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    val capped = MeasureSpec.makeMeasureSpec(maxContentH, MeasureSpec.AT_MOST)
+                    super.onMeasure(widthMeasureSpec, capped)
+                }
+            }.apply {
+                isVerticalScrollBarEnabled = true
+                overScrollMode = View.OVER_SCROLL_NEVER
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+            scroller.addView(customContent)
+            sheet.addView(scroller)
+        }
+
+        // Optional action rows
+        if (actions.isNotEmpty()) {
+            val neutralRipple = if (palette.isDark) {
+                Color.argb(26, 255, 255, 255)
+            } else {
+                Color.argb(18, 12, 24, 41)
+            }
+            val dangerRipple = if (palette.isDark) {
+                Color.argb(40, 251, 113, 133)
+            } else {
+                Color.argb(28, 225, 29, 72)
+            }
+            actions.forEachIndexed { idx, action ->
+                val prevWasNonDestructive = idx > 0 && !actions[idx - 1].destructive
+                if (action.destructive && prevWasNonDestructive) {
+                    sheet.addView(makeDivider(context, palette, topMargin = 5f, bottomMargin = 5f))
+                }
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = context.dp(50f)
+                    isClickable = true
+                    isFocusable = true
+                    background = makeRippleRoundedBg(
+                        context = context,
+                        fillColor = Color.TRANSPARENT,
+                        rippleColor = if (action.destructive) dangerRipple else neutralRipple,
+                        cornerDp = 14f
+                    )
+                    setPadding(context.dp(6f), context.dp(8f), context.dp(8f), context.dp(8f))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        if (idx > 0 && !(action.destructive && prevWasNonDestructive)) {
+                            topMargin = context.dp(2f)
+                        }
+                    }
+                    attachPressScale(this, 0.985f)
+                    setOnClickListener {
+                        Haptics.perform(context, Haptics.Kind.TICK)
+                        animateDismiss { action.onClick() }
+                    }
+                }
+                val iconChip = FrameLayout(context).apply {
+                    background = pillBg(
+                        context,
+                        if (action.destructive) palette.dangerSoft else palette.segmentBg,
+                        11f
+                    )
+                    layoutParams = LinearLayout.LayoutParams(context.dp(38f), context.dp(38f)).apply {
+                        marginEnd = context.dp(12f)
+                    }
+                    addView(ImageView(context).apply {
+                        setImageResource(action.iconRes)
+                        setColorFilter(if (action.destructive) palette.danger else palette.textPrimary)
+                        layoutParams = FrameLayout.LayoutParams(
+                            context.dp(18f), context.dp(18f), Gravity.CENTER
+                        )
+                    })
+                }
+                val textCol = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                textCol.addView(TextView(context).apply {
+                    text = action.label
+                    setTextColor(if (action.destructive) palette.danger else palette.textPrimary)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                if (!action.subtitle.isNullOrBlank()) {
+                    textCol.addView(TextView(context).apply {
+                        text = action.subtitle
+                        setTextColor(palette.textSecondary)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.6f)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        setPadding(0, context.dp(1.5f), 0, 0)
+                    })
+                }
+                row.addView(iconChip)
+                row.addView(textCol)
+                sheet.addView(row)
+            }
+        }
+
+        // Optional button bar (Secondary + Primary pill buttons side-by-side)
+        if (!primaryLabel.isNullOrBlank() || !secondaryLabel.isNullOrBlank()) {
+            val btnRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = context.dp(14f)
+                }
+            }
+            if (!secondaryLabel.isNullOrBlank()) {
+                val secRipple = if (palette.isDark) {
+                    Color.argb(30, 255, 255, 255)
+                } else {
+                    Color.argb(20, 12, 24, 41)
+                }
+                val secBtn = TextView(context).apply {
+                    text = secondaryLabel
+                    gravity = Gravity.CENTER
+                    setTextColor(palette.textPrimary)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    background = makeRippleRoundedBg(context, palette.segmentBg, secRipple, 13f)
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, context.dp(46f), 1f
+                    ).apply {
+                        if (!primaryLabel.isNullOrBlank()) marginEnd = context.dp(10f)
+                    }
+                    attachPressScale(this, 0.96f)
+                    setOnClickListener {
+                        Haptics.perform(context, Haptics.Kind.TICK)
+                        animateDismiss { onSecondary?.invoke() }
+                    }
+                }
+                btnRow.addView(secBtn)
+            }
+            if (!primaryLabel.isNullOrBlank()) {
+                val priRipple = Color.argb(48, 255, 255, 255)
+                val priBg = if (primaryDestructive) {
+                    // Solid deep rose gives crisp WCAG contrast (>5:1) with white text in both Light & Dark mode
+                    makeRippleRoundedBg(
+                        context = context,
+                        fillColor = Color.parseColor("#E11D48"),
+                        rippleColor = priRipple,
+                        cornerDp = 13f
+                    )
+                } else {
+                    RippleDrawable(
+                        ColorStateList.valueOf(priRipple),
+                        accentButtonBg(context, palette, 13f),
+                        pillBg(context, Color.WHITE, 13f)
+                    )
+                }
+                val priBtn = TextView(context).apply {
+                    text = primaryLabel
+                    gravity = Gravity.CENTER
+                    setTextColor(if (primaryDestructive) Color.WHITE else palette.onAccent)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    background = priBg
+                    layoutParams = LinearLayout.LayoutParams(0, context.dp(46f), 1f)
+                    attachPressScale(this, 0.96f)
+                    setOnClickListener {
+                        Haptics.perform(context, Haptics.Kind.CLICK)
+                        animateDismiss { onPrimary?.invoke() }
+                    }
+                }
+                btnRow.addView(priBtn)
+            }
+            sheet.addView(btnRow)
+        }
+
+        // Swipe-down-to-dismiss gesture on sheet container
+        val slop = ViewConfiguration.get(context).scaledTouchSlop
+        val flingDismissVy = context.dpF(650f)
+        val distanceDismiss = context.dpF(88f)
+        var dragStartY = 0f
+        var draggingDown = false
+        var vt: VelocityTracker? = null
+
+        sheet.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    vt?.recycle()
+                    vt = VelocityTracker.obtain().also { it.addMovement(ev) }
+                    dragStartY = ev.rawY
+                    draggingDown = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    vt?.addMovement(ev)
+                    val dy = ev.rawY - dragStartY
+                    if (!draggingDown && dy > slop) {
+                        draggingDown = true
+                    }
+                    if (draggingDown) {
+                        val clamped = dy.coerceAtLeast(0f)
+                        sheet.translationY = clamped
+                        val h = sheet.height.toFloat().coerceAtLeast(context.dpF(240f))
+                        scrim.alpha = (1f - (clamped / h) * 0.7f).coerceIn(0.2f, 1f)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val dy = (ev.rawY - dragStartY).coerceAtLeast(0f)
+                    val vy = vt?.let {
+                        it.computeCurrentVelocity(1000)
+                        it.yVelocity
+                    } ?: 0f
+                    vt?.recycle()
+                    vt = null
+                    if (draggingDown && (dy > distanceDismiss || vy > flingDismissVy)) {
+                        animateDismiss()
+                    } else if (draggingDown) {
+                        sheet.animate().translationY(0f).setDuration(180L).setInterpolator(sheetInterpolator).start()
+                        scrim.animate().alpha(1f).setDuration(180L).start()
+                    }
+                    draggingDown = false
+                    true
+                }
+                else -> false
+            }
+        }
+
+        // System nav bar & cutout inset handling (works for 3-button AND gesture nav)
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            val sysLeft: Int
+            val sysRight: Int
+            val sysBottom: Int
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val sys = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                )
+                sysLeft = sys.left
+                sysRight = sys.right
+                sysBottom = sys.bottom
+            } else {
+                sysLeft = insets.systemWindowInsetLeft
+                sysRight = insets.systemWindowInsetRight
+                sysBottom = insets.systemWindowInsetBottom
+            }
+            sheet.setPadding(
+                hPadBase + sysLeft,
+                context.dp(10f),
+                hPadBase + sysRight,
+                bottomPadBase + sysBottom
+            )
+            insets
+        }
+
+        root.addView(sheet)
+        dialog.setContentView(root)
+        if (context is Activity && (context.isFinishing || context.isDestroyed)) return dialog
+        dialog.show()
+
+        // Smooth enter animation
+        sheet.alpha = 0.85f
+        sheet.translationY = context.dpF(180f)
+        scrim.alpha = 0f
+        sheet.post {
+            if (isDismissing || !dialog.isShowing) return@post
+            val h = sheet.height.toFloat().coerceAtLeast(context.dpF(180f))
+            sheet.translationY = h
+            scrim.animate()
+                .alpha(1f)
+                .setDuration(220L)
+                .start()
+            sheet.animate()
+                .translationY(0f)
+                .alpha(1f)
+                .setDuration(270L)
+                .setInterpolator(sheetInterpolator)
+                .start()
+        }
+        return dialog
+    }
+
+    fun showConfirmSheet(
+        context: Context,
+        palette: ThemePalette,
+        title: String,
+        message: String,
+        confirmLabel: String,
+        cancelLabel: String = "Cancel",
+        destructive: Boolean = true,
+        iconRes: Int? = if (destructive) R.drawable.ic_delete else null,
+        onConfirm: () -> Unit
+    ): Dialog {
+        return showBottomSheet(
+            context = context,
+            palette = palette,
+            title = title,
+            subtitle = message,
+            fallbackIconRes = iconRes,
+            fallbackIconDestructive = destructive,
+            primaryLabel = confirmLabel,
+            primaryDestructive = destructive,
+            onPrimary = onConfirm,
+            secondaryLabel = cancelLabel
+        )
     }
 
     fun formatFileSize(bytes: Long): String {

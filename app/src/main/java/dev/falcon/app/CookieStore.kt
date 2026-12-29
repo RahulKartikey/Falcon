@@ -142,10 +142,25 @@ object CookieStore {
             val cm = CookieManager.getInstance()
             for (url in site.cookieDomains) {
                 val raw = cm.getCookie(url) ?: continue
+                val host = android.net.Uri.parse(url).host.orEmpty().lowercase()
+                val domains = LinkedHashSet<String>().apply {
+                    if (host.isNotBlank()) add(host)
+                    when {
+                        host.endsWith("instagram.com") -> add(".instagram.com")
+                        host.endsWith("youtube.com") -> add(".youtube.com")
+                        host.endsWith("google.com") -> add(".google.com")
+                        host.isNotBlank() -> add(".$host")
+                    }
+                }
                 raw.split(';').forEach { part ->
                     val name = part.substringBefore('=').trim()
                     if (name.isNotEmpty()) {
                         cm.setCookie(url, "$name=; Max-Age=0; Path=/")
+                        cm.setCookie(url, "$name=; Max-Age=0; Path=/; Secure")
+                        for (domain in domains) {
+                            cm.setCookie(url, "$name=; Domain=$domain; Path=/; Max-Age=0; Secure")
+                            cm.setCookie(url, "$name=; Domain=$domain; Path=/; Max-Age=0")
+                        }
                     }
                 }
             }

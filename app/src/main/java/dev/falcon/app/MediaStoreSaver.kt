@@ -267,6 +267,17 @@ object MediaStoreSaver {
         return deleted
     }
 
+    fun deleteMediaBatch(context: Context, items: List<RecentDownload>): Int {
+        var deletedCount = 0
+        for (item in items) {
+            try {
+                if (deleteMedia(context, item)) deletedCount++
+            } catch (_: Throwable) {
+            }
+        }
+        return deletedCount
+    }
+
     private fun persistThumbnail(
         context: Context,
         sourceFile: File,
@@ -369,6 +380,7 @@ object MediaStoreSaver {
             "jpg", "jpeg" -> "image/jpeg"
             "png" -> "image/png"
             "webp" -> "image/webp"
+            "gif" -> "image/gif"
             else -> when (kind) {
                 MediaKind.AUDIO -> "audio/*"
                 MediaKind.PHOTO -> "image/*"

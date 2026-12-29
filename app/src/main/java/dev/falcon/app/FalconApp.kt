@@ -35,8 +35,11 @@ class FalconApp : Application() {
         private val checkExecutor = Executors.newSingleThreadExecutor { r ->
             Thread(r, "fl-ver-check").apply { isDaemon = true }
         }
+        private val initLock = Any()
         private val initStarted = AtomicBoolean(false)
-        private val initLatch = CountDownLatch(1)
+
+        @Volatile
+        private var initLatch = CountDownLatch(1)
         private val updating = AtomicBoolean(false)
         private val checkingUpdate = AtomicBoolean(false)
 
@@ -50,8 +53,16 @@ class FalconApp : Application() {
         private var activeUpdateLatch: CountDownLatch? = null
 
         fun initEngineAsync(context: Context, forceRetry: Boolean = false) {
-            if (!forceRetry && !initStarted.compareAndSet(false, true)) return
-            if (forceRetry && engineReady) return
+            val latchToCountDown: CountDownLatch
+            synchronized(initLock) {
+                if (!forceRetry && !initStarted.compareAndSet(false, true)) return
+                if (forceRetry && engineReady) return
+                if (forceRetry) {
+                    initStarted.set(true)
+                    initLatch = CountDownLatch(1)
+                }
+                latchToCountDown = initLatch
+            }
             val appCtx = context.applicationContext
             DownloadRepository.updateEngine(EngineState(EngineStatus.INITIALIZING))
             engineExecutor.execute {
@@ -91,23 +102,19 @@ class FalconApp : Application() {
                         EngineState(EngineStatus.ERROR, errorDetail = initError)
                     )
                 } finally {
-                    initLatch.countDown()
+                    latchToCountDown.countDown()
                 }
             }
         }
 
-        fun checkUpdatesOnForeground(context: Context) {
+        fun checkUpdatesOnForeground(context: Context, force: Boolean = false) {
             if (!engineReady || updating.get()) return
             val appCtx = context.applicationContext
-            val currentVer = safeVersion(appCtx)
-            if (currentVer.isNullOrBlank()) {
-                updateYtDlpAsync(appCtx, silent = true)
-                return
-            }
-
             val sp = appCtx.getSharedPreferences("falcon_prefs", Context.MODE_PRIVATE)
-            val lastCheck = sp.getLong(PREF_LAST_UPDATE_CHECK, 0L)
-            if (System.currentTimeMillis() - lastCheck < CHECK_INTERVAL_MS) return
+            if (!force) {
+                val lastCheck = sp.getLong(PREF_LAST_UPDATE_CHECK, 0L)
+                if (System.currentTimeMillis() - lastCheck < CHECK_INTERVAL_MS) return
+            }
 
             if (!checkingUpdate.compareAndSet(false, true)) return
             checkExecutor.execute {
@@ -121,7 +128,7 @@ class FalconApp : Application() {
 
                         val installedNow = safeVersion(appCtx)
                         val newer = isNewerVersion(latest, installedNow)
-                        Log.i(TAG, "yt-dlp check: installed=$installedNow latest=$latest updateAvailable=$newer")
+                        Log.i(TAG, "yt-dlp check: installed=$installedNow latest=$latest updateAvailable=$newer force=$force")
                         if (!updating.get()) {
                             DownloadRepository.updateEngine(
                                 EngineState(
@@ -130,6 +137,9 @@ class FalconApp : Application() {
                                     latestVersion = if (newer) latest else null
                                 )
                             )
+                            if (newer && (force || installedNow.isNullOrBlank())) {
+                                updateYtDlpAsync(appCtx, silent = true)
+                            }
                         }
                     }
                 } catch (_: Throwable) {

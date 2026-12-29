@@ -45,13 +45,15 @@ class ShareActivity : Activity() {
             return
         }
 
-        // Multiple URLs, Instagram /p/ photo posts, /share/ links, Stories, or Pure Playlists open Falcon's interactive picker
+        // Multiple URLs, Instagram /p/ photo posts, /share/ links, Stories, Reddit, Facebook share, or Pure Playlists open Falcon's interactive picker
         val needsPicker = extractedList.size > 1 ||
             UrlExtractor.isInstagramPostPath(extracted) ||
             UrlExtractor.isInstagramStoryUrl(extracted) ||
             UrlExtractor.isInstagramShareUrl(extracted) ||
             UrlExtractor.isPurePlaylistUrl(extracted) ||
-            UrlExtractor.isPinterestUrl(extracted)
+            UrlExtractor.isPinterestUrl(extracted) ||
+            UrlExtractor.isRedditUrl(extracted) ||
+            UrlExtractor.isFacebookShareUrl(extracted)
 
         if (needsPicker) {
             startActivity(Intent(this, MainActivity::class.java).apply {

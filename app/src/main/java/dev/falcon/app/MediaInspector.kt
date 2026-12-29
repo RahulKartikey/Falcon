@@ -170,9 +170,10 @@ object MediaInspector {
         val appCtx = context.applicationContext
 
         inspectExecutor.execute {
+            var resolvedUrl = rawUrl
             try {
                 // 0) Resolve short/share redirect links (instagram.com/share/..., facebook.com/share/..., fb.watch/..., pin.it/..., redd.it/...)
-                val url = if (UrlExtractor.isInstagramShareUrl(rawUrl) ||
+                resolvedUrl = if (UrlExtractor.isInstagramShareUrl(rawUrl) ||
                     UrlExtractor.isFacebookShareUrl(rawUrl) ||
                     rawUrl.contains("pin.it/", ignoreCase = true) ||
                     rawUrl.contains("redd.it/", ignoreCase = true)
@@ -182,6 +183,7 @@ object MediaInspector {
                 } else {
                     rawUrl
                 }
+                val url = resolvedUrl
                 if (activeInspectToken.get() != token) return@execute
 
                 // 1) Pure YouTube Playlist / Channel OR user switched to "Full playlist" -> FAST `--flat-playlist`!
@@ -298,14 +300,7 @@ object MediaInspector {
                 if (activeInspectToken.get() != token) return@execute
                 Log.w(TAG, "Inspect failed for $rawUrl: ${t.message}")
 
-                val resolved = if (UrlExtractor.isInstagramShareUrl(rawUrl) ||
-                    UrlExtractor.isFacebookShareUrl(rawUrl) ||
-                    rawUrl.contains("pin.it/", true) ||
-                    rawUrl.contains("redd.it/", true)
-                ) {
-                    val ua = if (rawUrl.contains("redd.it/", true)) REDDIT_UA else DESKTOP_UA
-                    resolveRedirectUrl(rawUrl, ua) ?: rawUrl
-                } else rawUrl
+                val resolved = resolvedUrl
 
                 // If Instagram failed because content is login/audience-restricted and user isn't connected
                 val low = t.message.orEmpty().lowercase()
@@ -711,6 +706,7 @@ object MediaInspector {
                 val fps: Int,
                 val isMp4: Boolean,
                 val isAvc: Boolean,
+                val isVp9: Boolean,
                 val bytes: Long,
                 val hasAudio: Boolean,
                 val itag: String,
@@ -762,8 +758,9 @@ object MediaInspector {
                 val fps = f.optInt("fps", 30)
                 val isMp4 = mime.contains("video/mp4", ignoreCase = true)
                 val isAvc = mime.contains("avc1", ignoreCase = true)
+                val isVp9 = mime.contains("vp9", ignoreCase = true) || mime.contains("vp09", ignoreCase = true)
                 val hasAudio = f.has("audioQuality") || f.has("audioChannels")
-                videos.add(YtVideo(tier, fps, isMp4, isAvc, bytes, hasAudio, itag, streamUrl, mime))
+                videos.add(YtVideo(tier, fps, isMp4, isAvc, isVp9, bytes, hasAudio, itag, streamUrl, mime))
             }
 
             if (videos.isEmpty()) return null
@@ -780,7 +777,15 @@ object MediaInspector {
             for (tier in grouped.keys.sortedDescending()) {
                 val picked = grouped[tier]?.maxWithOrNull(
                     compareBy<YtVideo>(
-                        { if (tier <= 1080 && it.isAvc) 3 else if (it.isMp4) 2 else 1 },
+                        {
+                            when {
+                                tier <= 1080 && it.isAvc -> 4
+                                tier > 1080 && it.isVp9 && it.isMp4 -> 4
+                                tier > 1080 && it.isVp9 -> 3
+                                it.isMp4 -> 2
+                                else -> 1
+                            }
+                        },
                         { if (it.hasAudio && tier <= 360) 1 else 0 },
                         { it.fps },
                         { it.bytes }
@@ -848,7 +853,7 @@ object MediaInspector {
             val audioOptions = listOf(
                 AudioQualityOption(
                     id = "mp3",
-                    label = "MP3 · 320k",
+                    label = "MP3 · HQ",
                     audioFormat = "mp3",
                     sizeBytes = mp3Est,
                     directAudioUrl = mp3Source?.url,
@@ -1012,7 +1017,7 @@ object MediaInspector {
                 val audioOptions = listOf(
                     AudioQualityOption(
                         id = "mp3",
-                        label = "MP3 · 320k",
+                        label = "MP3 · HQ",
                         audioFormat = "mp3",
                         sizeBytes = if (dur > 0L) dur * 24_000L else 0L,
                         directAudioUrl = bestMp4Url,
@@ -1279,7 +1284,7 @@ object MediaInspector {
                     audioOptions = listOf(
                         AudioQualityOption(
                             id = "mp3",
-                            label = "MP3 · 320k",
+                            label = "MP3 · HQ",
                             audioFormat = "mp3",
                             sizeBytes = 0L,
                             directAudioUrl = directVidUrl,
@@ -1572,7 +1577,7 @@ object MediaInspector {
                             )
                         ),
                         audioOptions = listOf(
-                            AudioQualityOption("mp3", "MP3 · 320k", "mp3", 0L, vidUrl, "video/mp4", CookieStore.WEBVIEW_UA),
+                            AudioQualityOption("mp3", "MP3 · HQ", "mp3", 0L, vidUrl, "video/mp4", CookieStore.WEBVIEW_UA),
                             AudioQualityOption("m4a", "M4A · AAC", "m4a", 0L, vidUrl, "video/mp4", CookieStore.WEBVIEW_UA)
                         )
                     )
@@ -1711,7 +1716,7 @@ object MediaInspector {
                         )
                     ),
                     audioOptions = listOf(
-                        AudioQualityOption("mp3", "MP3 · 320k", "mp3", 0L, vidUrl, "video/mp4", CookieStore.WEBVIEW_UA),
+                        AudioQualityOption("mp3", "MP3 · HQ", "mp3", 0L, vidUrl, "video/mp4", CookieStore.WEBVIEW_UA),
                         AudioQualityOption("m4a", "M4A · AAC", "m4a", 0L, vidUrl, "video/mp4", CookieStore.WEBVIEW_UA)
                     )
                 )
@@ -2122,7 +2127,7 @@ object MediaInspector {
         val mp3Est = if (durationSec > 0L) (durationSec * 32_000L) else bestAudioBytes
         val m4aEst = if (chosenAudioBytes > 0L) chosenAudioBytes else if (durationSec > 0L) (durationSec * 20_000L) else 0L
         val audioOptions = listOf(
-            AudioQualityOption("mp3", "MP3 · 320k", "mp3", mp3Est),
+            AudioQualityOption("mp3", "MP3 · HQ", "mp3", mp3Est),
             AudioQualityOption("m4a", "M4A · AAC", "m4a", m4aEst),
             AudioQualityOption("best", "Original", "best", bestAudioBytes)
         )
@@ -2261,7 +2266,7 @@ object MediaInspector {
                 audioOptions = listOf(
                     AudioQualityOption(
                         id = "mp3",
-                        label = "MP3 · 320k",
+                        label = "MP3 · HQ",
                         audioFormat = "mp3",
                         sizeBytes = 0L,
                         directAudioUrl = vidUrl,
@@ -2392,9 +2397,10 @@ object MediaInspector {
                 for (i in 0 until galleryItems.length()) {
                     val mediaId = galleryItems.optJSONObject(i)?.optString("media_id").orEmpty()
                     val m = mediaMeta.optJSONObject(mediaId) ?: continue
-                    val imgUrl = m.optJSONObject("s")?.optString("u").orEmpty().replace("&amp;", "&")
+                    val imgUrl = unescapeHtmlEntities(m.optJSONObject("s")?.optString("u").orEmpty().trim())
                     if (imgUrl.startsWith("http")) {
-                        slides.add(CarouselSlide(slides.size, isVideo = false, previewUrl = imgUrl, downloadUrl = imgUrl))
+                        val previewUrl = pickRedditPreviewUrl(m, imgUrl)
+                        slides.add(CarouselSlide(slides.size, isVideo = false, previewUrl = previewUrl, downloadUrl = imgUrl))
                     }
                 }
             } else {
@@ -2432,16 +2438,47 @@ object MediaInspector {
         }
     }
 
+    private fun pickRedditPreviewUrl(mediaNode: JSONObject, fallbackUrl: String): String {
+        val previews = mediaNode.optJSONArray("p") ?: return fallbackUrl
+        var bestMidUrl: String? = null
+        var bestMidWidth = -1
+        var bestLargeUrl: String? = null
+        var bestLargeWidth = Int.MAX_VALUE
+        var bestSmallUrl: String? = null
+        var bestSmallWidth = -1
+        for (i in 0 until previews.length()) {
+            val p = previews.optJSONObject(i) ?: continue
+            val u = unescapeHtmlEntities(p.optString("u").trim())
+            if (!u.startsWith("http")) continue
+            val w = p.optInt("x", 0)
+            when {
+                w in 640..1080 -> if (w > bestMidWidth) {
+                    bestMidWidth = w
+                    bestMidUrl = u
+                }
+                w > 1080 -> if (w < bestLargeWidth) {
+                    bestLargeWidth = w
+                    bestLargeUrl = u
+                }
+                w >= 320 -> if (w > bestSmallWidth) {
+                    bestSmallWidth = w
+                    bestSmallUrl = u
+                }
+            }
+        }
+        return bestMidUrl ?: bestLargeUrl ?: bestSmallUrl ?: fallbackUrl
+    }
+
     private fun tryFetchPinterestPhoto(ctx: Context, url: String): InspectedMedia? {
         val html = fetchUrlText(url) ?: return null
-        val ogImg = Regex("""property="og:image"\s+content="([^"]+)"""")
-            .find(html)?.groupValues?.getOrNull(1)
-            ?: Regex("""content="([^"]+)"\s+property="og:image"""")
-                .find(html)?.groupValues?.getOrNull(1)
+        val ogImg = extractMetaProperty(html, "og:image")?.trim()
+            ?.takeIf { it.startsWith("http", ignoreCase = true) }
             ?: return null
         val highRes = ogImg.replace(Regex("""/\d+x/"""), "/originals/")
-        val ogTitle = Regex("""property="og:title"\s+content="([^"]+)"""")
-            .find(html)?.groupValues?.getOrNull(1)?.trim()?.take(72) ?: "Pinterest Pin"
+        val ogTitle = extractMetaProperty(html, "og:title")?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.take(72)
+            ?: "Pinterest Pin"
         val thumb = downloadPreviewFile(ctx, ogImg, "pin_${url.hashCode()}.jpg")
         val slide = CarouselSlide(0, isVideo = false, previewUrl = ogImg, downloadUrl = highRes, localPreviewPath = thumb)
         return InspectedMedia(
@@ -2458,6 +2495,51 @@ object MediaInspector {
             audioOptions = emptyList(),
             carouselSlides = listOf(slide)
         )
+    }
+
+    private val META_TAG_REGEX = Regex("""<meta\b[^>]*>""", RegexOption.IGNORE_CASE)
+    private val META_PROP_REGEX = Regex("""(?:^|\s)property\s*=\s*(?:"([^"]*)"|'([^']*)')""", RegexOption.IGNORE_CASE)
+    private val META_CONTENT_REGEX = Regex("""(?:^|\s)content\s*=\s*(?:"([^"]*)"|'([^']*)')""", RegexOption.IGNORE_CASE)
+    private val HTML_ENTITY_REGEX = Regex("""&(#(?:[xX][0-9a-fA-F]+|[0-9]+)|amp|quot|apos|lt|gt);""")
+
+    private fun extractMetaProperty(html: String, propertyName: String): String? {
+        for (match in META_TAG_REGEX.findAll(html)) {
+            val tag = match.value
+            val propMatch = META_PROP_REGEX.find(tag) ?: continue
+            val propVal = (propMatch.groups[1]?.value ?: propMatch.groups[2]?.value).orEmpty().trim()
+            if (!propVal.equals(propertyName, ignoreCase = true)) continue
+            val contentMatch = META_CONTENT_REGEX.find(tag) ?: continue
+            val raw = contentMatch.groups[1]?.value ?: contentMatch.groups[2]?.value ?: continue
+            if (raw.isNotEmpty()) return unescapeHtmlEntities(raw)
+        }
+        return null
+    }
+
+    private fun unescapeHtmlEntities(input: String): String {
+        if ('&' !in input) return input
+        return HTML_ENTITY_REGEX.replace(input) { m ->
+            val entity = m.groupValues[1]
+            when {
+                entity.equals("amp", ignoreCase = true) -> "&"
+                entity.equals("quot", ignoreCase = true) -> "\""
+                entity.equals("apos", ignoreCase = true) -> "'"
+                entity.equals("lt", ignoreCase = true) -> "<"
+                entity.equals("gt", ignoreCase = true) -> ">"
+                entity.startsWith("#x", ignoreCase = true) -> {
+                    val cp = entity.substring(2).toIntOrNull(16)
+                    if (cp != null && cp > 0 && Character.isValidCodePoint(cp) && cp !in 0xD800..0xDFFF) {
+                        String(Character.toChars(cp))
+                    } else m.value
+                }
+                entity.startsWith("#") -> {
+                    val cp = entity.substring(1).toIntOrNull(10)
+                    if (cp != null && cp > 0 && Character.isValidCodePoint(cp) && cp !in 0xD800..0xDFFF) {
+                        String(Character.toChars(cp))
+                    } else m.value
+                }
+                else -> m.value
+            }
+        }
     }
 
     // =========================================================================

@@ -53,7 +53,13 @@ data class PausedDownloadRecord(
     val directUserAgent: String = "",
     val directVideoBytes: Long = 0L,
     val directAudioBytes: Long = 0L,
-    val uploader: String = ""
+    val uploader: String = "",
+    val batchId: String = "",
+    val batchIndex: Int = 0,
+    val batchTotal: Int = 0,
+    val batchSucceeded: Int = 0,
+    val batchFailed: Int = 0,
+    val pendingBatchJson: String = ""
 )
 
 class Prefs(context: Context) {
@@ -127,6 +133,12 @@ class Prefs(context: Context) {
             put("directVideoBytes", record.directVideoBytes)
             put("directAudioBytes", record.directAudioBytes)
             put("uploader", record.uploader)
+            put("batchId", record.batchId)
+            put("batchIndex", record.batchIndex)
+            put("batchTotal", record.batchTotal)
+            put("batchSucceeded", record.batchSucceeded)
+            put("batchFailed", record.batchFailed)
+            put("pendingBatchJson", record.pendingBatchJson)
         }
         sp.edit().putString(KEY_PAUSED_JOB, o.toString()).apply()
     }
@@ -162,7 +174,13 @@ class Prefs(context: Context) {
                 directUserAgent = o.optString("directUserAgent", ""),
                 directVideoBytes = o.optLong("directVideoBytes", 0L),
                 directAudioBytes = o.optLong("directAudioBytes", 0L),
-                uploader = o.optString("uploader", "")
+                uploader = o.optString("uploader", ""),
+                batchId = o.optString("batchId", ""),
+                batchIndex = o.optInt("batchIndex", 0),
+                batchTotal = o.optInt("batchTotal", 0),
+                batchSucceeded = o.optInt("batchSucceeded", 0),
+                batchFailed = o.optInt("batchFailed", 0),
+                pendingBatchJson = o.optString("pendingBatchJson", "")
             )
         } catch (_: Throwable) {
             null
@@ -231,5 +249,23 @@ class Prefs(context: Context) {
         private const val KEY_DISMISSED_CLIP = "dismissed_clip"
         private const val KEY_PAUSED_JOB = "paused_job_v1"
         private const val KEY_RECENTS = "recent_downloads_v2"
+
+        fun parsePendingBatchTitles(raw: String): List<String> {
+            if (raw.isBlank()) return emptyList()
+            return try {
+                val arr = JSONArray(raw)
+                val out = ArrayList<String>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val u = o.optString("u")
+                    if (!u.startsWith("http")) continue
+                    val t = o.optString("t", "").ifBlank { UrlExtractor.hostLabel(u) }
+                    out.add(t)
+                }
+                out
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        }
     }
 }

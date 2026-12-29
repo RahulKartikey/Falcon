@@ -107,6 +107,7 @@ class CookieLoginActivity : Activity() {
                     Haptics.perform(this@CookieLoginActivity, Haptics.Kind.CLICK)
                     CookieStore.clear(this@CookieLoginActivity, site)
                     Toast.makeText(this@CookieLoginActivity, "${site.displayName} session cleared", Toast.LENGTH_SHORT).show()
+                    setResult(RESULT_OK)
                     finish()
                 }
             })

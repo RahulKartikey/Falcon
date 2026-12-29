@@ -22,6 +22,7 @@ object UrlExtractor {
         """facebook\.com/share/[^?\s#]+""",
         RegexOption.IGNORE_CASE
     )
+    private val pinterestHostRegex = Regex("""^([a-z0-9-]+\.)?pinterest\.[a-z.]+$""")
 
     fun extract(raw: CharSequence?): String? = extractAll(raw).firstOrNull()
 
@@ -70,7 +71,7 @@ object UrlExtractor {
 
     fun isPinterestUrl(url: String): Boolean {
         val h = hostLabel(url)
-        return h == "pin.it" || h == "pinterest.com" || h.endsWith(".pinterest.com") || h.contains("pinterest.")
+        return h == "pin.it" || pinterestHostRegex.matches(h)
     }
 
     fun isXUrl(url: String): Boolean {
