@@ -17,7 +17,7 @@
 
 <br /><br />
 
-**[Download Latest APK](https://github.com/RahulKartikey/Falcon/releases/latest)** · **Falcon v1.1.0**
+**[Download Latest APK](https://github.com/RahulKartikey/Falcon/releases/latest)** · **Falcon v1.1.1**
 
 </div>
 

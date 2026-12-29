@@ -581,9 +581,9 @@ object UiKit {
             }
         }
 
+        // Only window properties that never require DecorView go before setContentView.
         dialog.window?.apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
             clearFlags(
                 WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS or
@@ -595,33 +595,15 @@ object UiKit {
                 isNavigationBarContrastEnforced = false
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                setDecorFitsSystemWindows(false)
                 attributes = attributes.apply {
                     layoutInDisplayCutoutMode =
                         WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
                 }
-                insetsController?.let { ic ->
-                    val navFlag = android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                    if (!palette.isDark) {
-                        ic.setSystemBarsAppearance(navFlag, navFlag)
-                    } else {
-                        ic.setSystemBarsAppearance(0, navFlag)
-                    }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                attributes = attributes.apply {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                 }
-            } else {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    attributes = attributes.apply {
-                        layoutInDisplayCutoutMode =
-                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                    }
-                }
-                var flags = decorView.systemUiVisibility
-                if (!palette.isDark && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    flags = flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    flags = flags and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
-                }
-                decorView.systemUiVisibility = flags
             }
         }
 
@@ -1026,8 +1008,50 @@ object UiKit {
 
         root.addView(sheet)
         dialog.setContentView(root)
+        // Configure layout, edge-to-edge, and WindowInsetsController strictly AFTER setContentView
+        // so PhoneWindow.mDecor is initialized (avoids Android 14 NPE in getInsetsController).
+        dialog.window?.apply {
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    decorView
+                    setDecorFitsSystemWindows(false)
+                } catch (_: Throwable) {
+                }
+            }
+        }
         if (context is Activity && (context.isFinishing || context.isDestroyed)) return dialog
         dialog.show()
+        dialog.window?.apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val ic = try {
+                    decorView
+                    insetsController
+                } catch (_: Throwable) {
+                    null
+                }
+                if (ic != null) {
+                    val navFlag = android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                    if (!palette.isDark) {
+                        ic.setSystemBarsAppearance(navFlag, navFlag)
+                    } else {
+                        ic.setSystemBarsAppearance(0, navFlag)
+                    }
+                }
+            } else {
+                try {
+                    var flags = decorView.systemUiVisibility
+                    if (!palette.isDark && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        flags = flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        flags = flags and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+                    }
+                    decorView.systemUiVisibility = flags
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        root.requestApplyInsets()
 
         // Smooth enter animation
         sheet.alpha = 0.85f
