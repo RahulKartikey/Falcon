@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/falcon-banner.jpg" alt="Falcon — Fast. Sharp. Turbo." width="100%" />
+
 # Falcon
 
 **Ultra-minimal native Android video, audio & photo downloader.**  
@@ -17,7 +19,7 @@
 
 <br /><br />
 
-**[Download Latest APK](https://github.com/RahulKartikey/Falcon/releases/latest)** · **Falcon v1.1.1**
+**[Download Latest APK (`Falcon.apk`)](https://github.com/RahulKartikey/Falcon/releases/latest)**
 
 </div>
 
@@ -66,5 +68,5 @@ gradle assembleRelease -Puniversal=true
 ---
 
 <div align="center">
-<sub>Made with ♥ by <b>Rahul Kartikey</b></sub>
+<sub>Made with ♥ by <b><a href="https://github.com/RahulKartikey">Rahul Kartikey</a></b></sub>
 </div>
